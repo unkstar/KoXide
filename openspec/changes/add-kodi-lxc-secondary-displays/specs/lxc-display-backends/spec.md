@@ -1,69 +1,54 @@
-# KoXide 跨 LXC 的副屏显示路径
+# KoXide 副屏后端与切换
 
 ## Purpose
 
-为同一 PVE 宿主机的 Kodi 与其他 LXC 建立可验证的副屏呈现路径。先证明控制权或图像缓冲可以由接收方实际使用，再按直接驱屏、客户端驱屏和 Kodi 驱屏的优先级选择实现。
+定义三种受支持的副屏呈现后端，以及它们对缓冲、帧生命周期和显示服务器的共同约束。
 
 ## ADDED Requirements
 
-### Requirement: 两类 fd 必须独立完成端到端验证
+### Requirement: 三种后端必须都能上屏
 
-实验 MUST 在目标容器权限和独立 namespace 配置下用共享目录内的路径型 Unix socket 传递 fd，并将控制通道、fd 接收和设备实际使用分别记为结果。
+实现 MUST 至少支持三种模式，由 `/etc/panel-backend` 选择，共用同一块副屏与同一份配置。
 
-#### Scenario: lease 从 Kodi 到客户端
+#### Scenario: xvfb+pipe
 
-- **WHEN** Kodi 为允许的副屏创建包含所需 connector、CRTC 和 plane 的 lease，并通过 `SCM_RIGHTS` 发送
-- **THEN** 客户端能用收到的 fd 枚举获租对象，在副屏实际展示测试图并观察翻页，整个过程 Kodi 主屏继续显示
-- **AND** 撤销后旧 fd 无法再对该副屏发起有效的显示变更
+- **WHEN** 选择 `xvfb+pipe`
+- **THEN** Xvfb 常驻，采集进程把画面写入共享 FIFO，Kodi 侧垫片读帧后翻页
+- **AND** 该模式必须保留为回退路径
 
-#### Scenario: DMA-BUF 从 Kodi 到客户端
+#### Scenario: xvfb+dma
 
-- **WHEN** Kodi 发送可扫描 BO 的 DMA-BUF fd、像素格式、尺寸、内存 plane、offset、stride 和 modifier
-- **THEN** 接收方经声明的访问方式在空闲 BO 中写入唯一色块和帧号，Kodi 将同一 BO 实际显示在副屏，读写边界与行距正确
-- **AND** 报告分别记录 CPU 写映射、需要时的 GPU 导入、同步与实际扫描输出
+- **WHEN** 选择 `xvfb+dma`
+- **THEN** Xvfb 常驻，客户端呈现进程持有 lease，把画面写入扫描缓冲并直接 `SetCrtc`/`PageFlip`
 
-#### Scenario: 只有一项跨容器能力成立
+#### Scenario: wayland
 
-- **WHEN** 其中一种 fd 能正确接收并工作，另一种在发送、接收、导入或使用时失败
-- **THEN** 实验报告定位失败层级并保留原始错误，在后续选择中只启用已满足实际依赖的路线
+- **WHEN** 选择 `wayland`
+- **THEN** sway（wlroots）以 headless 后端常驻，Chromium 作为 Wayland 客户端渲染
+- **AND** 呈现进程用 `zwlr_export_dmabuf` 取得合成器输出的 dma-buf，导入后直接翻页（零拷贝）
 
-### Requirement: 按约定顺序选用通过恢复验收的后端
+### Requirement: 扫描缓冲必须是线性的
 
-实现 MUST 先验证 A，再在不满足功能或恢复门槛时推进 B，最后才深化 C。每条依赖可满足的路线都做对应的最小 X Server 恢复实验。选中的路线还须完成实际应用和恢复回归。
+实现 MUST 只提交 i915 可扫描输出的缓冲；合成器的 tiled/compressed 缓冲 MUST NOT 直接用作扫描缓冲。
 
-#### Scenario: A 由物理副屏 Xorg 直接呈现
+#### Scenario: 合成器默认分配 tiled
 
-- **WHEN** 客户端启动器收到有效 lease 并以实际继承的 fd 编号启动 `Xorg -masterfd <fd>` 和 `modesetting`
-- **THEN** 连接该 Xorg 的应用能在被授权副屏按实际支持的显示模式呈现，并能观测到该副屏的刷新与帧进度
-- **AND** 记录再次获取新 lease 时旧 X11 连接及应用窗口的状态
+- **WHEN** Wayland 合成器以默认 modifier 分配输出缓冲
+- **THEN** `AddFB2WithModifiers` 返回 `EINVAL`
+- **AND** 启动合成器时必须强制线性分配（如 `WLR_EGL_NO_MODIFIERS=1`）
 
-#### Scenario: B 由客户端驱动现有 Xvfb 的物理输出
+#### Scenario: 需要 CPU 写入的缓冲
 
-- **WHEN** A 的试验记录说明需要后备路线，客户端已收到副屏 lease
-- **THEN** 客户端呈现进程在该物理 DRM 设备分配显示缓冲、注册 FB，取得本地 Xvfb 的画面后自行翻页，原 X 应用仍连接同一个 Xvfb
-- **AND** 记录采用的直接抓图或中转拷贝路径以及原 Xvfb 会话的恢复结果
+- **WHEN** 呈现路径需要 CPU 写入扫描缓冲
+- **THEN** 使用 lease fd 上的 dumb buffer 或 `/dev/dma_heap/system` 分配的 dma-buf
+- **AND** 记录 `udmabuf` 需要 sealed memfd 与 `CAP_SYS_RAWIO` 的限制
 
-#### Scenario: C 由 Kodi 承担副屏显示
+### Requirement: 帧生命周期必须跟随翻页完成
 
-- **WHEN** 前两条路线均有阻塞或不可接受的恢复行为，跨容器 DMA-BUF 已验证可用
-- **THEN** Kodi 分配并导出缓冲，客户端写入后报告就绪，Kodi 提交副屏翻页并在安全时归还旧槽
-- **AND** 双方按协议识别当前授权、缓冲池、槽和帧序号
+呈现进程 MUST 使用帧池，并且只在该槽已不再被扫描输出时回收。
 
-### Requirement: 缓冲复用遵循实际写入与扫描时序
+#### Scenario: 立即销毁已提交的帧
 
-实现 MUST 使用与实际内存布局一致的像素访问，等待写入完成后才提交，并仅在显示硬件已停止读取相应旧缓冲时重新开放该槽。
-
-#### Scenario: Xvfb 帧的行距与扫描缓冲不匹配
-
-- **WHEN** 抓图接口给出的像素格式或行距与 BO 布局不匹配
-- **THEN** 呈现方使用已验证的转换或按行复制，并通过每行边缘标记校验，记录此次额外搬运
-
-#### Scenario: 连续翻页与旧槽回收
-
-- **WHEN** 槽 0 正在扫描，槽 1 写完并提交
-- **THEN** 收到切入槽 1 的完成证据后才能把槽 0 交还生产者，槽 1 保持占用直至被后继提交替换
-
-#### Scenario: 撤销时仍有旧映射
-
-- **WHEN** 路线 C 的旧客户端在授权结束后仍保有一份可写 DMA-BUF fd 或映射
-- **THEN** 新授权用独立缓冲池，旧帧通知被丢弃。旧客户端继续写自己的旧页也不能改变新客户端的画面
+- **WHEN** 呈现进程在提交后立刻释放该帧的 dma-buf
+- **THEN** 后续 `PageFlip` 返回 `ENOENT`
+- **AND** 必须改为保留最近 2–3 帧，翻页成功后才回收旧槽

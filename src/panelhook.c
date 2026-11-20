@@ -19,6 +19,7 @@
 #include <xf86drmMode.h>
 #include <drm/drm_mode.h>
 #include <sys/stat.h>
+#include <signal.h>
 #include <poll.h>
 #include <ctype.h>
 
@@ -176,7 +177,8 @@ static void *lease_server(void *arg) {
         if (conn >= 0 && pf[1].revents) {
             char buf[64];
             ssize_t n = recv(conn, buf, sizeof(buf) - 1, MSG_DONTWAIT);
-            if (n <= 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) n = 1;
+            if (n == 0) {
                 int rrc = drmModeSetCrtc(g_master_fd, g_crtc_id, g_fbids[0], 0, 0, &g_conn_id, 1, &g_mode);
                 shim_log("lease client gone, reclaim setcrtc rc=%d errno=%d", rrc, errno);
                 g_lease_active = 0;
@@ -201,7 +203,22 @@ static void *lease_server(void *arg) {
                 close(c);
                 continue;
             }
-            if (conn >= 0) { ssize_t w = write(c, "BUSY\n", 5); (void)w; close(c); continue; }
+            if (conn >= 0) {
+                struct ucred cred; socklen_t cl = sizeof(cred);
+                int alive = 0;
+                if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &cl) == 0 && cred.pid > 0)
+                    alive = (kill(cred.pid, 0) == 0 || errno == EPERM);
+                if (alive) {
+                    shim_log("lease busy: pid %d still holds it", (int)cred.pid);
+                    ssize_t w = write(c, "BUSY\n", 5); (void)w;
+                    close(c);
+                    continue;
+                }
+                shim_log("stale lease client (pid gone), taking over");
+                drmModeRevokeLease(g_master_fd, g_lessee_id);
+                close(conn); conn = -1;
+                g_lease_active = 0;
+            }
             g_lessee_id = 0;
             g_lease_active = 1;
             usleep(200000);
