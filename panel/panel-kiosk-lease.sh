@@ -28,6 +28,11 @@ if ! xdpyinfo -display :99 >/dev/null 2>&1; then
     exit 1
 fi
 
+DISPLAY=:99 xset s off 2>/dev/null || true
+DISPLAY=:99 xset s noblank 2>/dev/null || true
+DISPLAY=:99 xset -dpms 2>/dev/null || true
+DISPLAY=:99 xset dpms 0 0 0 2>/dev/null || true
+
 setsid chromium --kiosk --no-sandbox --disable-dev-shm-usage --disable-gpu --num-raster-threads=4 \
   --no-first-run --no-default-browser-check --disable-infobars \
   --window-size="$DW,$DH" --window-position=0,0 \
