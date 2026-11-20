@@ -44,6 +44,7 @@ static unsigned char *g_maps[2] = {NULL, NULL};
 static volatile int g_front = 0;
 static int inited = 0;
 
+static void check_panel_owner(void);
 static void shim_log(const char *fmt, ...) {
     FILE *f = fopen("/var/log/kodi-panel-shim.log", "a"); if (!f) return;
     va_list ap; va_start(ap, fmt);
@@ -123,6 +124,8 @@ static void *render_thread(void *arg) {
         int eof = 0;
         while (render_on) {
             if (g_lease_active) { usleep(20000); continue; }
+            { static time_t last_chk; time_t now = time(NULL);
+              if (now - last_chk >= 2) { last_chk = now; check_panel_owner(); } }
             int back = 1 - g_front;
             unsigned char *dst = g_maps[back];
             if (!dst) { eof = 1; break; }
@@ -232,6 +235,27 @@ static void *lease_server(void *arg) {
         }
     }
     return NULL;
+}
+
+/* 自检：确认我们的 CRTC 仍然绑定在面板 connector 上；被 Kodi 抢占就重新 SetCrtc */
+static void check_panel_owner(void) {
+    if (g_lease_active || g_master_fd < 0 || !g_conn_id) return;
+    drmModeConnectorPtr c = real_getconnector(g_master_fd, g_conn_id);
+    if (!c) return;
+    uint32_t enc = c->encoder_id;
+    real_freeconnector(c);
+    if (!enc) { shim_log("panel has no encoder, retake"); goto retake; }
+    drmModeEncoderPtr e = drmModeGetEncoder(g_master_fd, enc);
+    if (!e) return;
+    uint32_t crtc = e->crtc_id;
+    drmModeFreeEncoder(e);
+    if (crtc == g_crtc_id) return;
+    shim_log("panel stolen: bound to crtc %u, retaking %u", crtc, g_crtc_id);
+retake:
+    {
+        int rc = drmModeSetCrtc(g_master_fd, g_crtc_id, g_fbids[g_front], 0, 0, &g_conn_id, 1, &g_mode);
+        shim_log("retake setcrtc rc=%d errno=%d", rc, errno);
+    }
 }
 
 static void setup_panel(int fd) {
