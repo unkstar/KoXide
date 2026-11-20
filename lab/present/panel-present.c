@@ -111,8 +111,9 @@ int main(int argc, char **argv) {
         unsigned char *dst = map[back];
         long bytes = 0;
         if (full) {
+            size_t rowsz = (size_t)w * 4;
             for (int y = 0; y < h; y++)
-                memcpy(dst + (size_t)y * pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
+                memcpy(dst + (size_t)y * pitch, img->data + (size_t)y * img->bytes_per_line, rowsz);
             bytes = (long)w * h * 4;
         } else {
             for (int ty = 0; ty < h; ty += tile) {
@@ -148,7 +149,7 @@ int main(int argc, char **argv) {
             fflush(stdout);
             tprev = now;
         }
-        usleep((useconds_t)(1000000 / (fps > 0 ? fps : 60) / 2));
+        usleep((useconds_t)(1000000 / (fps > 0 ? fps : 60)));
     }
     printf("exit flips=%ld copied=%ldKB\n", flips, copied / 1024);
     return 0;
