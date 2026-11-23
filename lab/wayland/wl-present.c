@@ -102,6 +102,19 @@ static int relese_and_reacquire(int *drmfd_out, uint32_t *conn, uint32_t *crtc) 
     return -1;
 }
 
+static drmModeModeInfo pick_mode(int fd, uint32_t conn, int w, int h) {
+    drmModeConnectorPtr c = drmModeGetConnector(fd, conn);
+    drmModeModeInfo best = {0};
+    if (c) {
+        for (int i = 0; i < c->count_modes; i++) {
+            if (c->modes[i].hdisplay == w && c->modes[i].vdisplay == h) { best = c->modes[i]; break; }
+        }
+        if (!best.hdisplay && c->count_modes) best = c->modes[0];
+        drmModeFreeConnector(c);
+    }
+    return best;
+}
+
 static int lease_alive(int fd) {
     drmModeObjectListPtr l = drmModeGetLease(fd);
     if (!l) return 0;
@@ -171,6 +184,10 @@ int main(int argc, char **argv) {
             usleep(200000);
             continue;
         }
+        if (fs.width != (uint32_t)mode.hdisplay || fs.height != (uint32_t)mode.vdisplay) {
+            drmModeModeInfo pm = pick_mode(drmfd, conn, fs.width, fs.height);
+            if (pm.hdisplay) mode = pm;
+        }
         uint32_t hs[4] = {handle, 0, 0, 0}, ps[4] = {fs.stride[0], 0, 0, 0}, os[4] = {fs.offset[0], 0, 0, 0};
         uint64_t mod = ((uint64_t)fs.mod_hi << 32) | fs.mod_lo;
         uint32_t fb = 0;
@@ -191,6 +208,9 @@ int main(int argc, char **argv) {
         s->fr = fr; s->handle = handle; s->fb = fb; s->fd = fs.fd[0]; s->used = 1;
         int krc = 0;
         if (first) {
+            /* 拔插后显示器可能需要一次完整的 disable→enable 才会重新同步 */
+            drmModeSetCrtc(drmfd, crtc, 0, 0, 0, NULL, 0, NULL);
+            usleep(150000);
             krc = drmModeSetCrtc(drmfd, crtc, fb, 0, 0, &conn, 1, &mode);
             if (krc == 0) { first = 0; printf("SetCrtc ok fb=%u\n", fb); }
             else printf("SetCrtc failed rc=%d errno=%d\n", krc, errno);
