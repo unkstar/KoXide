@@ -93,6 +93,22 @@ static int lease_connect(uint32_t *conn, uint32_t *crtc) {
     return fd;
 }
 
+static int relese_and_reacquire(int *drmfd_out, uint32_t *conn, uint32_t *crtc) {
+    for (int a = 0; a < 60; a++) {
+        int fd = lease_connect(conn, crtc);
+        if (fd >= 0) { *drmfd_out = fd; return 0; }
+        sleep(1);
+    }
+    return -1;
+}
+
+static int lease_alive(int fd) {
+    drmModeObjectListPtr l = drmModeGetLease(fd);
+    if (!l) return 0;
+    free(l);
+    return 1;
+}
+
 static void slot_release(int drmfd, struct slot *s) {
     if (s->fr) { zwlr_export_dmabuf_frame_v1_destroy(s->fr); s->fr = NULL; }
     if (s->fb) { drmModeRmFB(drmfd, s->fb); s->fb = 0; }
@@ -102,6 +118,8 @@ static void slot_release(int drmfd, struct slot *s) {
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     int seconds = 86400;
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
     for (int i = 0; i < POOL; i++) { pool[i].fd = -1; }
@@ -171,14 +189,37 @@ int main(int argc, char **argv) {
         }
 
         s->fr = fr; s->handle = handle; s->fb = fb; s->fd = fs.fd[0]; s->used = 1;
+        int krc = 0;
         if (first) {
-            int r2 = drmModeSetCrtc(drmfd, crtc, fb, 0, 0, &conn, 1, &mode);
-            printf("SetCrtc rc=%d fb=%u\n", r2, fb);
-            if (r2 == 0) first = 0;
+            krc = drmModeSetCrtc(drmfd, crtc, fb, 0, 0, &conn, 1, &mode);
+            if (krc == 0) { first = 0; printf("SetCrtc ok fb=%u\n", fb); }
+            else printf("SetCrtc failed rc=%d errno=%d\n", krc, errno);
         } else {
-            int r2 = drmModePageFlip(drmfd, crtc, fb, 0, NULL);
-            if (r2) fprintf(stderr, "PageFlip rc=%d errno=%d\n", r2, errno);
-            else flips++;
+            krc = drmModePageFlip(drmfd, crtc, fb, 0, NULL);
+            if (krc == 0) flips++;
+            else printf("PageFlip failed rc=%d errno=%d\n", krc, errno);
+        }
+        if (krc != 0) {
+            /* 先试着重新申请租约：拿到说明旧租约已失效；拿到 BUSY 说明租约还在我们手里（CRTC 暂时无效） */
+            int nfd = -1; uint32_t nc = conn, nr = crtc;
+            for (int a = 0; a < 3 && nfd < 0; a++) {
+                nfd = lease_connect(&nc, &nr);
+                if (nfd < 0) sleep(1);
+            }
+            if (nfd >= 0) {
+                printf("lease re-acquired fd=%d crtc=%u\n", nfd, nr);
+                for (int k = 0; k < POOL; k++) { slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
+                close(drmfd);
+                drmfd = nfd; conn = nc; crtc = nr;
+                {
+                    drmModeConnectorPtr c2 = drmModeGetConnector(drmfd, conn);
+                    if (c2 && c2->count_modes) mode = c2->modes[0];
+                    if (c2) drmModeFreeConnector(c2);
+                }
+            } else {
+                printf("crtc not ready (%d), retry full modeset\n", krc);
+            }
+            first = 1;
         }
         idx = (idx + 1) % POOL;
         usleep(300000);
