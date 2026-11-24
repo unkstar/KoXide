@@ -192,7 +192,7 @@ Kodi 侧垫片是唯一的出租方：
 5. 写入 `panel.conf`：`main_panel` / `secondary_panel`（内部记录 connector 类型 + 同类序号 + EDID 摘要），用户只看到编号与名字；
 6. 校验：重启 Kodi 后垫片按配置匹配连接器，若不匹配则记录错误并进入待机，**不会**猜一个屏。
 
-**运行前提**：需要 DRM master，所以 `koxide-setup` 会提示并停掉 Kodi（或由用户在 Kodi 未运行时执行）。
+**运行位置**：Kodi 容器内（`/usr/local/bin/koxide-setup`）。需要 DRM master，所以它会提示并 `systemctl stop kodi`，配置完成后重新启动 Kodi。
 
 **为什么不靠自动识别**：垫片在 Kodi 初始化之前启动，看不到"Kodi 正在用哪个连接器"；把主屏判断交给用户确认是唯一不会选错的方式。
 
