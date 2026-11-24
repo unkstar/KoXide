@@ -119,3 +119,22 @@
 - **WHEN** `agent.conf` 中 `panel_id = 1`
 - **THEN** agent 只申请 1 号副屏的租约
 - **AND** 对 1 号副屏的 `PAUSE`/`GRANT`/`OSD_SHOW` 才被处理
+### Requirement: 收养后必须恢复到上次的源
+
+自动收养完成后，若“上次源”仍然有效，实现 MUST 自动把租约重新授给它。
+
+#### Scenario: 换屏后恢复
+
+- **WHEN** 副屏被换掉并完成自动收养
+- **THEN** 约 2 秒后自动把租约授给上次活动的源
+- **AND** 若该源已被标记 invalid，则保持待机
+
+### Requirement: 触摸绑定必须跟随面板角色
+
+触摸设备 MUST 按配置的 `touch_match` 绑定到面板角色，而不是固定 event 号。
+
+#### Scenario: 换屏后触摸设备变化
+
+- **WHEN** 新面板没有匹配的触摸设备
+- **THEN** 触摸自动禁用并记录
+- **AND** 不把事件投递给错误的源
