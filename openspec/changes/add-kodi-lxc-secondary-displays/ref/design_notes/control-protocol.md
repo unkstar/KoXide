@@ -16,6 +16,8 @@
 | 8 | u32 | req_id | 请求序号，响应必须回填 |
 | 12 | u32 | length | payload 字节数（不含头），上限 4096 |
 
+> **多副屏预留**：`LEASE_REQ` / `LEASE_GRANT` / `PAUSE_*` / `OSD_SHOW` / `PANEL_INFO` 的 payload 首字段统一为 `u16 panel_id`。v1 固定为 0；这样 v2 支持多块副屏时不必改帧格式。
+
 版本不匹配时回 `NACK/BAD_VERSION` 并携带自己支持的范围，然后断开。未知 `type` 回 `NACK/UNKNOWN_TYPE`，不崩溃。
 
 ## 2. 字符串与结构
@@ -29,8 +31,8 @@
 | --- | --- | --- | --- |
 | 0x01 | HELLO | C→S | u16 min_ver, u16 max_ver, u32 caps, str name |
 | 0x02 | HELLO_ACK | S→C | u16 ver, u32 caps, str backend, u8 session_preserving |
-| 0x10 | LEASE_REQ | C→S | u16 backend_id, u16 want_w, u16 want_h |
-| 0x11 | LEASE_GRANT | S→C | u32 conn_id, u32 crtc_id, u32 plane_id, u32 lease_seq, u32 mode_index + fd |
+| 0x10 | LEASE_REQ | C→S | u16 panel_id, u16 backend_id, u16 want_w, u16 want_h |
+| 0x11 | LEASE_GRANT | S→C | u16 panel_id, u32 conn_id, u32 crtc_id, u32 plane_id, u32 lease_seq, u32 mode_index + fd |
 | 0x12 | LEASE_REVOKE | S→C | u32 reason |
 | 0x13 | LEASE_RELEASE | C→S | u32 lease_seq（主动归还） |
 | 0x20 | PAUSE_REQ | S→C | u32 timeout_ms |
@@ -43,8 +45,8 @@
 | 0x32 | STATE | S→C | u32 lease_seq, u16 state, u16 backend_id, u32 frame_seq |
 | 0x33 | PING | 双向 | 空 |
 | 0x34 | PONG | 双向 | 空 |
-| 0x40 | PANEL_INFO | S→C | u16 w, u16 h, u16 mode_count, 重复{ u16 w, u16 h, u16 refresh } |
-| 0x41 | OSD_SHOW | S→C | u32 duration_ms, str text |
+| 0x40 | PANEL_INFO | S→C | u16 panel_id, u16 w, u16 h, u16 mode_count, 重复{ u16 w, u16 h, u16 refresh } |
+| 0x41 | OSD_SHOW | S→C | u16 panel_id, u32 duration_ms, str text |
 
 `status`/`error` 取值：0 OK，1 BUSY，2 BAD_VERSION，3 UNKNOWN_TYPE，4 NO_SUCH_BACKEND，5 REVOKED，6 TIMEOUT，7 PANEL_GONE，8 KMS_BUSY，9 MODE_UNSUPPORTED，10 NOT_READY，11 INTERNAL。
 
