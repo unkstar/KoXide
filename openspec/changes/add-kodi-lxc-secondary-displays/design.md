@@ -148,7 +148,7 @@ Kodi 侧垫片是唯一的出租方：
 
 | 交付物 | 作用 |
 | --- | --- |
-| `koxide-agent`（单二进制，含四种后端） | `serve --backend wayland\|xvfb+pipe\|xvfb+dma\|xorg+lease`、`doctor`、`status` |
+| `koxide-agent`（单二进制，含四种后端） | `serve --backend wayland\|xvfb+pipe\|xvfb+dma\|xorg+lease`、`doctor`、`status`；`agent.conf` 里的 `panel_id` 声明它服务哪块副屏 |
 | `/etc/koxide/agent.conf` | 后端、`panel_mode`、socket 路径、渲染参数、是否声明触摸 |
 | `koxide-agent.service` | `Restart=always`、`RestartSec=2`，退避由 agent 内部处理 |
 | `koxide-install-client` | 幂等安装：复制二进制/配置/服务、写 LXC 绑定与 cgroup 规则、enable、自动跑 `doctor` |
@@ -227,6 +227,36 @@ Kodi 侧垫片是唯一的出租方：
 - 控制 socket `/opt/panel/lease.sock` 权限 `0660`，属组 `koxide`；Kodi 容器与各 agent 容器都加入该组。
 - 触摸注入只接受宿主桥的连接（校验源地址/peer），客户端容器不能直接注入。
 - 租约只覆盖副屏的 connector/crtc/plane 三个对象，不暴露其他 KMS 资源。
+
+### 23. 热插拔与换屏：按“角色”绑定，能自动收养就不打扰用户
+
+Windows/macOS 的做法是：记住显示器的 EDID，插上就恢复；出现不认识的就先扩展再让你调。我们照这个思路，但把“主/副”当成角色，而不是把端口写死。
+
+**绑定模型**
+
+- 配置里每个 role（`main` / `secondary[panel_id]`）记录：**EDID 指纹**（厂商+型号+序列/尺寸哈希）+ 上次使用的连接器路径。
+- 连接器路径只用于展示，不参与匹配；换端口不影响。
+
+**插拔/换屏时的决策**
+
+| 情况 | 行为 |
+| --- | --- |
+| 绑定的屏在位 | 直接使用，无提示 |
+| 绑定的屏不在，且**恰好一个**候选副屏 | **自动收养**：更新绑定、写回配置（带备份）、日志记录，OSD 显示 `Input: <name>` |
+| 绑定的屏不在，且**多个**候选 | 不猜：进入待机，提示运行 `koxide-setup --reconfigure` 或 `koxide-ctl assign <n> secondary` |
+| 新屏插在与旧屏相同的端口 | 视为“绑定不在 + 单候选” → 自动收养 |
+| 主屏被拔掉 | 不自动把副屏升为主屏：垫片停止出租（单屏规则），Kodi 自行处理主屏缺失 |
+| 运行中拔掉正在显示的副屏 | 立即 revoke、进待机；插回（或换成另一块单屏）后按上表恢复 |
+
+**免跑 setup 的重新绑定**
+
+- `koxide-ctl screens`：列出检测到的屏幕（EDID 名、连接器、当前角色、是否 Kodi 主屏）；
+- `koxide-ctl assign <n> secondary`：把第 n 块绑为副屏，立即生效并持久化；
+- `koxide-setup --reconfigure`：只有在有歧义或要改分辨率/帧率时才需要。
+
+**待机画面**
+
+使用 PM5544 测试卡（彩条 + 中央圆 + 网格 + 灰阶），参考图见 [pm5544.png](ref/design_notes/pm5544.png)（来源：Wikimedia Commons，`File:Philips PM5544.svg`）。
 
 ## 附：实验数据
 

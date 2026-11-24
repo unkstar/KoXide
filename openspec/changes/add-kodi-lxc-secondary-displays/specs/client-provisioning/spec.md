@@ -84,3 +84,38 @@
 
 - **WHEN** 两个连接器的 EDID 完全相同
 - **THEN** 仍能通过点亮编号区分，并在配置中记录连接器路径
+### Requirement: 换屏与热插拔必须尽量免配置
+
+实现 MUST 按“角色 + EDID 指纹”绑定副屏，并在无歧义时自动收养新屏。
+
+#### Scenario: 换上另一块屏（单候选）
+
+- **WHEN** 原副屏不在位，且当前只有一个候选副屏
+- **THEN** 自动收养该屏：更新绑定、写回配置、日志记录
+- **AND** 用户不需要重新运行 `koxide-setup`
+
+#### Scenario: 多候选无法判断
+
+- **WHEN** 原副屏不在位，且有多个候选副屏
+- **THEN** 进入待机并提示运行 `koxide-setup --reconfigure` 或 `koxide-ctl assign <n> secondary`
+- **AND** 不得猜测
+
+#### Scenario: 换到另一个端口
+
+- **WHEN** 同一块屏插到不同的连接器
+- **THEN** 仍按 EDID 指纹识别为同一块屏，绑定不变
+
+#### Scenario: 重新绑定
+
+- **WHEN** 用户执行 `koxide-ctl assign <n> secondary`
+- **THEN** 立即生效并持久化，不需要重启 Kodi
+
+### Requirement: 多副屏的 agent 必须声明所服务的副屏编号
+
+`koxide-agent` MUST 从配置读取 `panel_id` 并只服务该副屏。
+
+#### Scenario: 副屏编号绑定
+
+- **WHEN** `agent.conf` 中 `panel_id = 1`
+- **THEN** agent 只申请 1 号副屏的租约
+- **AND** 对 1 号副屏的 `PAUSE`/`GRANT`/`OSD_SHOW` 才被处理
