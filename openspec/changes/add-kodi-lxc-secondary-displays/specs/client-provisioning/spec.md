@@ -138,17 +138,29 @@
 - **WHEN** 新面板没有匹配的触摸设备
 - **THEN** 触摸自动禁用并记录
 - **AND** 不把事件投递给错误的源
-### Requirement: 主屏缺失时必须给出可见提示
+### Requirement: 主屏缺失时必须给出可见提示与选择
 
-实现 MUST 在 Kodi 启动前检查主屏，缺失时在所有已连接屏上提示并暂停启动。
+实现 MUST 在 Kodi 启动前检查主屏，缺失时在所有已连接屏上提示，并允许用户选择下一步。
 
 #### Scenario: 主屏未接
 
 - **WHEN** `koxide-check` 发现配置的主屏不在位
-- **THEN** 在每一块已连接的屏上显示 `Main screen not found — run koxide-setup`
-- **AND** Kodi 暂不启动，检查每 2 秒重试
+- **THEN** 在每一块已连接的屏上显示：
+  `F1 = run koxide-setup`、`Esc = skip (Kodi chooses the screen)`
 
-#### Scenario: 主屏恢复
+#### Scenario: 用户按 F1
 
-- **WHEN** 主屏重新接入或用户重新运行 setup
-- **THEN** 检查通过，Kodi 自动启动，垫片按配置隐藏非主屏连接器
+- **WHEN** 用户按 F1
+- **THEN** 直接进入 `koxide-setup`（屏幕上的交互式配置，同时读键盘 evdev）
+- **AND** 完成后写回配置并让 Kodi 启动
+
+#### Scenario: 用户按 Esc 或超时
+
+- **WHEN** 用户按 Esc，或 30 秒无输入
+- **THEN** 写 `/run/koxide/disabled` 标志并让 Kodi 启动
+- **AND** 垫片在初始化时看到该标志即完全禁用（不隐藏连接器、不建立租约服务），由 Kodi 自行选择屏幕
+
+#### Scenario: 下次启动
+
+- **WHEN** 机器重启
+- **THEN** `/run` 下的禁用标志清除，按正常流程重新检查主屏

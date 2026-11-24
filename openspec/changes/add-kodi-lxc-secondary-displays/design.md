@@ -245,7 +245,7 @@ Windows/macOS 的做法是：记住显示器的 EDID，插上就恢复；出现�
 | 绑定的屏不在，且**恰好一个**候选副屏 | **自动收养**：更新绑定、写回配置（带备份）、日志记录，OSD 显示 `Input: <name>` |
 | 绑定的屏不在，且**多个**候选 | 不猜：进入待机，提示运行 `koxide-setup --reconfigure` 或 `koxide-ctl assign <n> secondary` |
 | 新屏插在与旧屏相同的端口 | 视为“绑定不在 + 单候选” → 自动收养 |
-| 主屏被拔掉 | 不把副屏升为主屏：停止出租；由 `koxide-check` 在所有已连接屏上显示“重新 setup”提示并暂停启动 Kodi，主屏恢复后自动继续 |
+| 主屏被拔掉 | 不把副屏升为主屏：停止出租；`koxide-check` 在所有已连接屏上显示 **F1=setup / Esc=跳过** 提示；Esc 则本次启动禁用垫片、由 Kodi 自行选屏 |
 | 运行中拔掉正在显示的副屏 | 立即 revoke、进待机；插回（或换成另一块单屏）后：收养完成 → 等 2 s → 若“上次源”仍有效则自动重新授给它 |
 
 **隐藏集合（关键修正）**
@@ -260,9 +260,17 @@ Windows/macOS 的做法是：记住显示器的 EDID，插上就恢复；出现�
 
 - Kodi 的 `ExecStartPre` 运行 `koxide-check`：读配置、枚举连接器、确认主屏在位；
 - 主屏在位 → 立即返回，Kodi 正常启动（垫片隐藏所有非主屏连接器）；
-- 主屏缺失 → 取得 DRM master，在**每一块已连接**的屏上绘制提示（`Main screen not found — run koxide-setup`），并**暂不启动 Kodi**，每 2 秒重试一次；
-- 主屏恢复（或 `koxide-setup` 重新指定）→ 自动退出检查，Kodi 启动；
-- 超过 10 分钟仍未恢复：记录错误并按配置 `main_missing_action`（`wait` 默认 / `start` 放行）处理，避免整机永久无 UI。
+- 主屏缺失 → 取得 DRM master，在**每一块已连接**的屏上显示提示：
+
+  ```
+  Main screen not found
+  F1  = run koxide-setup
+  Esc = skip (Kodi chooses the screen)
+  ```
+
+  - **F1** → 直接进入 `koxide-setup`（屏幕上的交互式配置，同时读键盘 evdev）；完成后写回配置，退出检查，Kodi 启动；
+  - **Esc**（或 30 秒无输入）→ 写 `/run/koxide/disabled` 标志，退出检查，Kodi 启动；垫片在初始化时看到该标志就**完全禁用自己**（不隐藏连接器、不建租约服务），让 Kodi 自行选择屏幕；
+  - 标志文件在 `/run` 下，重启即清除；用户恢复主屏后下次启动自动回到正常流程。
 
 **收养的写入**
 
