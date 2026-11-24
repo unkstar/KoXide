@@ -72,3 +72,23 @@
 - **WHEN** 客户端在 KMS 操作失败后需要判断租约状态
 - **THEN** 尝试申请新租约：成功说明旧租约已失效；返回 `BUSY` 说明租约仍归自己
 - **AND** 不得仅凭 `drmModeGetLease` 的返回值判断
+### Requirement: 手动切换必须可发现、可回退
+
+实现 MUST 在 Kodi 内提供副屏源选择入口，并在切换失败时给出可见反馈。
+
+#### Scenario: 用户在 Kodi 内选择源
+
+- **WHEN** 用户从 Kodi 的副屏源菜单选择某个后端
+- **THEN** 出租方按顺序执行切换，成功显示 `Input: <name>`
+- **AND** 失败时显示 `Input: <name> — no signal` 约 5 秒，然后切回上一个源
+
+#### Scenario: 源被标记失效
+
+- **WHEN** 某个源切换失败
+- **THEN** 该源标记为 invalid，不再参与自动切换
+- **AND** 直到用户手动再次选择它才重新可用
+
+#### Scenario: 主屏不在候选列表
+
+- **WHEN** 垫片识别出 Kodi 正在使用的主屏
+- **THEN** 该连接器 MUST NOT 出现在副屏源菜单中
