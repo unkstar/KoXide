@@ -42,3 +42,4 @@
 - [ ] 3.20 日志与观测：`/var/log/koxide/*`、logrotate、`koxide-ctl status` 字段。
 - [ ] 3.21 安全：socket `0660` + `koxide` 组、触摸注入来源校验。
 - [ ] 3.22 行为边界：单屏不出租、无配置不接管、hook 未命中不提供租约。
+- [ ] 3.22a `koxide-check`：Kodi 启动前检查主屏，缺失时在所有屏显示提示并暂停启动。

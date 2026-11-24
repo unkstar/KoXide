@@ -138,3 +138,17 @@
 - **WHEN** 新面板没有匹配的触摸设备
 - **THEN** 触摸自动禁用并记录
 - **AND** 不把事件投递给错误的源
+### Requirement: 主屏缺失时必须给出可见提示
+
+实现 MUST 在 Kodi 启动前检查主屏，缺失时在所有已连接屏上提示并暂停启动。
+
+#### Scenario: 主屏未接
+
+- **WHEN** `koxide-check` 发现配置的主屏不在位
+- **THEN** 在每一块已连接的屏上显示 `Main screen not found — run koxide-setup`
+- **AND** Kodi 暂不启动，检查每 2 秒重试
+
+#### Scenario: 主屏恢复
+
+- **WHEN** 主屏重新接入或用户重新运行 setup
+- **THEN** 检查通过，Kodi 自动启动，垫片按配置隐藏非主屏连接器

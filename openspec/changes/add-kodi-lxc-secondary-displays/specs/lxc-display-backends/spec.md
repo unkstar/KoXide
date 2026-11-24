@@ -163,5 +163,5 @@
 #### Scenario: 主屏缺失
 
 - **WHEN** 配置的主屏在启动时不存在
-- **THEN** 垫片不隐藏任何连接器、不提供租约
-- **AND** 记录错误，保证 Kodi 至少能拿到一块屏
+- **THEN** `koxide-check` 在所有已连接的屏上显示 `Main screen not found — run koxide-setup`，并暂不启动 Kodi
+- **AND** 主屏恢复或重新 setup 后自动继续启动
