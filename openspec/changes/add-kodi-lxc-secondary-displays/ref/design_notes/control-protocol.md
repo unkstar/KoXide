@@ -43,6 +43,8 @@
 | 0x32 | STATE | S→C | u32 lease_seq, u16 state, u16 backend_id, u32 frame_seq |
 | 0x33 | PING | 双向 | 空 |
 | 0x34 | PONG | 双向 | 空 |
+| 0x40 | PANEL_INFO | S→C | u16 w, u16 h, u16 mode_count, 重复{ u16 w, u16 h, u16 refresh } |
+| 0x41 | OSD_SHOW | S→C | u32 duration_ms, str text |
 
 `status`/`error` 取值：0 OK，1 BUSY，2 BAD_VERSION，3 UNKNOWN_TYPE，4 NO_SUCH_BACKEND，5 REVOKED，6 TIMEOUT，7 PANEL_GONE，8 KMS_BUSY，9 MODE_UNSUPPORTED，10 NOT_READY，11 INTERNAL。
 
@@ -73,7 +75,53 @@
 | F13 | fd 耗尽/租约数量超限 | LEASE_REQ | `EMFILE`/`ENFILE` | NACK INTERNAL，记录并跳过 |
 | F14 | 源列表为空 | 切换/源消失 | 无可用源 | 进入待机（§6） |
 
-## 6. 自动切换与待机
+## 6. 租约竞争：先到先得，不排队
+
+- 同一时刻只有一个持有者。第二个申请者立即收到 `NACK/BUSY`，不进入任何队列。
+- 申请者自行退避重试（建议指数退避 200 ms → 5 s，上限 1 次/秒）。
+- 持有者主动 `LEASE_RELEASE` 或进程消失后，等待中的申请者在下一次轮询时自然获得。
+
+## 7. 面板分辨率：识别与配置
+
+### 7.1 识别
+
+1. 垫片在 `PANEL_INFO` 中返回连接器当前可用模式（来自 EDID），顺序保持内核给出的顺序，首项即首选（通常是原生）。
+2. 面板重插后 MUST 重新读取；模式表变化时用新的首选模式。
+3. 垫片在授予租约时同时带上 `mode_index`，指向选中的模式。
+
+### 7.2 配置
+
+`/etc/panel.conf`（垫片与各后端共用）：
+
+| 键 | 取值 | 说明 |
+| --- | --- | --- |
+| `panel_mode` | `auto` 或 `2048x1536` | auto = 用 `PANEL_INFO` 首选；显式值 = 在模式表中查找同尺寸项 |
+| `hdmi_connector` | `auto` 或 `HDMI-A-1` | auto = 第一个有模式的 HDMI 连接器 |
+| `osd_ms` | 整数，默认 `3000` | 切源角标显示时长 |
+| `osd_text` | 可选 | 覆盖角标文案；默认用后端显示名 |
+
+### 7.3 各后端如何对齐目标分辨率
+
+| 后端 | 配置点 |
+| --- | --- |
+| `wayland` | `swaymsg output HEADLESS-1 mode WxH`，Chromium 窗口同尺寸 |
+| `xvfb+pipe` / `xvfb+dma` | `Xvfb -screen 0 WxHx24` |
+| `xorg+lease` | Xorg 起在租约 CRTC 上，用 `xrandr` 选目标模式 |
+
+呈现进程在收到帧后仍 MUST 按帧尺寸匹配面板模式（`pick_mode`）；找不到同尺寸模式时回 `NACK/MODE_UNSUPPORTED`（F11）。
+
+### 7.4 不做缩放
+
+呈现路径不做缩放：后端渲染尺寸必须等于目标模式；不一致即视为配置错误并回退到待机。
+
+## 8. 切源角标（OSD）
+
+- 切源完成后，出租方发 `OSD_SHOW`（默认 3 s），文本为后端显示名，例如 `输入源：Wayland`。
+- X11 后端用覆盖窗口绘制，Wayland 后端用 `layer-shell` 顶部右侧 surface 绘制；均为**右上角**、半透明底、白色文字、淡出。
+- 待机画面（PM5544）由垫片自己绘制，角标也由垫片绘制，文本为 `输入源：待机`。
+- 后端未实现 OSD 时，垫片在交权前把自己的占位帧画上角标，作为降级表现。
+
+## 9. 自动切换与待机
 
 - 出租方维护**源列表**（按配置顺序），每项记录：backend_id、安装位、最近失败时间、退避。
 - 当前源消失（F1/F7/主动退出/租约释放）时：标记失败 → 按退避跳过 → 尝试下一个可用源。
