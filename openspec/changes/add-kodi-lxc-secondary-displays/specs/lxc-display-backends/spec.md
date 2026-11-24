@@ -8,7 +8,7 @@
 
 ### Requirement: 四种后端必须都能上屏
 
-实现 MUST 至少支持四种模式，由 `/etc/panel-backend` 选择，共用同一块副屏与同一份配置。
+实现 MUST 至少支持四种模式，由 `/etc/koxide/panel.conf` 的 `backend` 键选择，共用同一块副屏与同一份配置。
 
 #### Scenario: xorg+lease
 
@@ -84,7 +84,8 @@
 
 - **WHEN** 合成器输出的尺寸与面板首选模式不一致
 - **THEN** 在连接器的模式表中查找同尺寸模式并使用
-- **AND** 找不到时回落到首选模式并记录警告
+- **AND** 找不到时回 `NACK/MODE_UNSUPPORTED`，由出租方进入待机（不得强推一个不匹配的模式）
+
 ### Requirement: 切换后必须提示当前输入源
 
 实现 MUST 在切源完成后于右上角显示当前输入源角标，并在配置的时长后消失。
@@ -92,13 +93,13 @@
 #### Scenario: 切换到某个后端
 
 - **WHEN** 租约授予某后端并确认首帧
-- **THEN** 右上角显示"输入源：<后端名>"，默认 3 秒后淡出
+- **THEN** 右上角显示 `Input: <name>`，默认 3 秒后淡出
 - **AND** 该角标不得遮挡主屏
 
 #### Scenario: 无可用源
 
 - **WHEN** 所有源都不可用
-- **THEN** 垫片显示 PM5544 待机画面，并显示"输入源：待机"
+- **THEN** 垫片显示 PM5544 待机画面，并显示 `Input: Standby`
 
 ### Requirement: 面板分辨率必须可配置且可识别
 
@@ -118,3 +119,34 @@
 
 - **WHEN** 重插后首选模式改变
 - **THEN** 重新读取模式表，按新首选配置；后端渲染尺寸必须同步更新
+
+### Requirement: 帧率必须可配置，默认 30 fps
+
+呈现路径 MUST 支持按配置调整捕获/提交频率，默认 30 fps。
+
+#### Scenario: 默认帧率
+
+- **WHEN** 未显式配置
+- **THEN** 以 30 fps 捕获并提交
+- **AND** `koxide-setup` 的最后一步允许用户选择 1–60 fps
+
+
+### Requirement: 单屏环境不得出租
+
+当没有独立的副屏时，实现 MUST NOT 提供租约服务。
+
+#### Scenario: 只有一块屏
+
+- **WHEN** 只有一个已连接显示输出（或副屏配置缺失）
+- **THEN** 垫片不启动租约服务，只记录日志
+- **AND** 客户端收到 `NACK/NO_PANEL` 错误
+
+
+### Requirement: 无配置时不得接管屏幕
+
+垫片 MUST NOT 在没有配置的情况下猜测副屏。
+
+#### Scenario: 首次运行
+
+- **WHEN** `panel.conf` 不存在
+- **THEN** 垫片不接管任何连接器，日志提示运行 `koxide-setup`

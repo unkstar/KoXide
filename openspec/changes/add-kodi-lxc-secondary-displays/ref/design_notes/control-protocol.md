@@ -48,7 +48,7 @@
 | 0x40 | PANEL_INFO | S→C | u16 panel_id, u16 w, u16 h, u16 mode_count, 重复{ u16 w, u16 h, u16 refresh } |
 | 0x41 | OSD_SHOW | S→C | u16 panel_id, u32 duration_ms, str text |
 
-`status`/`error` 取值：0 OK，1 BUSY，2 BAD_VERSION，3 UNKNOWN_TYPE，4 NO_SUCH_BACKEND，5 REVOKED，6 TIMEOUT，7 PANEL_GONE，8 KMS_BUSY，9 MODE_UNSUPPORTED，10 NOT_READY，11 INTERNAL。
+`status`/`error` 取值：0 OK，1 BUSY，2 BAD_VERSION，3 UNKNOWN_TYPE，4 NO_SUCH_BACKEND，5 REVOKED，6 TIMEOUT，7 PANEL_GONE，8 KMS_BUSY，9 MODE_UNSUPPORTED，10 NOT_READY，11 INTERNAL，12 NO_PANEL。
 
 ## 4. 状态机（承租方视角）
 
@@ -93,7 +93,7 @@
 
 ### 7.2 配置
 
-`/etc/panel.conf`（垫片与各后端共用）：
+`/etc/koxide/panel.conf`（垫片与各后端共用）：
 
 | 键 | 取值 | 说明 |
 | --- | --- | --- |

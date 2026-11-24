@@ -115,7 +115,7 @@ Kodi 侧垫片是唯一的出租方：
 
 - 切到新源后，在**右上角**显示英文角标 `Input: <name>`，默认 3 s 后淡出（TV 式交互）；i18n 留待以后。
 - X11 后端画一个覆盖窗口；Wayland 后端画 `layer-shell` 顶部右侧 surface。
-- 待机时由垫片在 PM5544 上绘制"输入源：待机"。
+- 待机时由垫片在 PM5544 上绘制 `Input: Standby`。
 - 后端未实现 OSD 时降级为"垫片在交权前把角标画进占位帧"。
 
 ### 13. 租约竞争：先到先得
@@ -126,7 +126,7 @@ Kodi 侧垫片是唯一的出租方：
 ### 14. 面板分辨率：识别与配置
 
 - **识别**：`PANEL_INFO` 返回连接器模式表（EDID 顺序，首项为首选）；面板重插后重新读取；授予租约时带 `mode_index`。
-- **配置**：`/etc/panel.conf` 的 `panel_mode`（`auto` 或面板报告支持的任意 `WxH`）、`hdmi_connector`（`auto` 或指定）、`osd_ms`、`osd_text`。
+- **配置**：`/etc/koxide/panel.conf` 的 `panel_mode`（`auto` 或面板报告支持的任意 `WxH`）、`hdmi_connector`（`auto` 或指定）、`osd_ms`、`osd_text`。
 - **默认**：不配置时用面板报告的最佳（首选）分辨率；显式配置可强制到面板支持的其他模式，满足特殊需求。
 - **对齐**：各后端把自己的显示服务器配到目标尺寸（sway output mode / Xvfb -screen / xrandr）。
 - **兜底**：呈现进程仍按帧尺寸匹配模式（`pick_mode`）；找不到回 `NACK/MODE_UNSUPPORTED`。
@@ -196,10 +196,37 @@ Kodi 侧垫片是唯一的出租方：
 
 **为什么不靠自动识别**：垫片在 Kodi 初始化之前启动，看不到"Kodi 正在用哪个连接器"；把主屏判断交给用户确认是唯一不会选错的方式。
 
-### 18. 多副屏（待定范围）
+### 18. 多副屏（v1 单屏，接口预留）
 
 - 协议以 `panel_id` 为单位（`PANEL_INFO` / `LEASE_*` 都带），结构上支持多块副屏。
-- v1 建议只实现单副屏；多副屏（以及每块屏各自的触控）列为 v2，需要先确认是否进 v1。
+- v1 只实现单副屏（已确认）；接口按多屏预留，详见 [多副屏论证](ref/design_notes/multi-panel.md)。v2 的切换语义（按屏独立 vs 全局）仍待定。
+
+### 19. 帧率、延迟与验收
+
+- 默认 **30 fps** 捕获（`capture_fps=30`，可配 1–60），`koxide-setup` 最后一步让用户选择。
+- 延迟**不设硬性门槛**：仪表盘/视频场景对触摸延迟不敏感，测量值只记录在验证文档里，不作为验收条件。
+- 验收以“画面正确、切源正确、恢复正确”为准，不以毫秒数为门槛。
+
+### 20. 交付、升级、日志与观测
+
+| 项 | 决定 |
+| --- | --- |
+| 打包 | `tar.gz + install.sh`（不依赖发行版包管理器），提供 `koxide-install-kodi` 与 `koxide-install-client` |
+| 升级 | 统一“先 stop → 替换 → start”；agent 支持 `--graceful`（先归还租约再退出） |
+| 日志 | `/var/log/koxide/{panel,agent,touch}.log`，logrotate 50 MB × 5 |
+| 观测 | `koxide-ctl status` 必须输出：当前源、租约序号、各源状态（active/invalid/未连接）、最近一次失败原因；`/metrics` 可选 |
+
+### 21. 行为边界
+
+- **只有一块屏**（没有副屏/副屏就是主屏）：垫片 MUST NOT 提供租约服务，只记日志；避免把 Kodi 主屏租走。
+- **无配置**（`panel.conf` 不存在）：垫片不接管任何屏，日志提示“请运行 koxide-setup”，不自动猜测。
+- **Kodi 兼容**：垫片通过 `drmModeGetResources` / `drmModeGetPlaneResources` 拦截；只要 Kodi 动态链接 libdrm 即可工作。首次拦截成功后才启动租约服务；若 Kodi 启动后未命中，`koxide-ctl status` 显示 `hook not hit` 且不提供租约。
+
+### 22. 安全
+
+- 控制 socket `/opt/panel/lease.sock` 权限 `0660`，属组 `koxide`；Kodi 容器与各 agent 容器都加入该组。
+- 触摸注入只接受宿主桥的连接（校验源地址/peer），客户端容器不能直接注入。
+- 租约只覆盖副屏的 connector/crtc/plane 三个对象，不暴露其他 KMS 资源。
 
 ## 附：实验数据
 

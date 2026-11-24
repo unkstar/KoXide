@@ -43,12 +43,12 @@
 
 ### Requirement: 会话丢失型切换必须显式确认
 
-`xorg+lease` 的租约一旦转移，该 X 会话不可恢复；控制端 MUST 在切换前告知并取得确认。
+`xorg+lease` 的租约一旦转移，该 X 会话不可恢复；控制端 MUST 在切换前告知。用户在 Kodi 源菜单中选择该切换即视为确认。
 
 #### Scenario: 从 xorg+lease 切走
 
 - **WHEN** 当前持有者是 `xorg+lease` 且控制端请求切换
-- **THEN** 控制端 MUST 提示“该 X 会话将终止”，并仅在确认后撤销租约
+- **THEN** 控制端 MUST 在菜单项中标注“该 X 会话将终止”，用户选择后才撤销租约
 - **AND** 切换完成后原 Xorg 进程必须退出或被重建，不得继续持有失效 fd
 
 #### Scenario: 切到 xorg+lease
@@ -72,6 +72,7 @@
 - **WHEN** 客户端在 KMS 操作失败后需要判断租约状态
 - **THEN** 尝试申请新租约：成功说明旧租约已失效；返回 `BUSY` 说明租约仍归自己
 - **AND** 不得仅凭 `drmModeGetLease` 的返回值判断
+
 ### Requirement: 手动切换必须可发现、可回退
 
 实现 MUST 在 Kodi 内提供副屏源选择入口，并在切换失败时给出可见反馈。
@@ -92,3 +93,17 @@
 
 - **WHEN** 垫片识别出 Kodi 正在使用的主屏
 - **THEN** 该连接器 MUST NOT 出现在副屏源菜单中
+
+### Requirement: 控制通道必须限定访问者
+
+租赁 socket 与触摸注入 MUST 限定为受信任的进程。
+
+#### Scenario: socket 权限
+
+- **WHEN** 创建 `/opt/panel/lease.sock`
+- **THEN** 权限为 `0660`，属组 `koxide`，仅该组成员可连接
+
+#### Scenario: 触摸注入来源
+
+- **WHEN** 收到触摸注入连接
+- **THEN** 只接受宿主触摸桥的 peer，其他来源一律拒绝

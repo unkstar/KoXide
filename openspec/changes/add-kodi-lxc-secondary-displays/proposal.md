@@ -13,7 +13,7 @@
 
 ## What Changes
 
-1. **四种受支持的后端**，由 `/etc/panel-backend` 选择：
+1. **四种受支持的后端**，由 `/etc/koxide/panel.conf` 的 `backend` 键选择：
    - `xorg+lease`：客户端容器内启动器接收 lease fd，exec `Xorg -masterfd`，Xorg 的 modesetting 驱动**直接驱动副屏**。零拷贝、兼容任意 X 应用，但租约转移即丢失 X 会话；用于**不需要触控、不需要多 X server 切换**的场景。
    - `xvfb+pipe`：Xvfb 常驻，采集进程把画面写入共享 FIFO，Kodi 侧垫片读帧并翻页（旧管线，兼容与回退）。
    - `xvfb+dma`：Xvfb 常驻，客户端呈现进程持有 lease，把 Xvfb 画面写入扫描缓冲并直接翻页。
@@ -35,9 +35,9 @@
 ## Impact
 
 - 宿主：Kodi 容器（200）加载垫片并出租副屏；面板容器（当前 212）运行 sway 或 Xvfb 与呈现进程；`xorg+lease` 模式下客户端容器自己跑 Xorg。
-- 现有 profile / 客户端配置导入保持可用，四种模式共用同一块副屏与同一份配置。
+- 现有 profile / 客户端配置导入保持可用，多种模式共用同一块副屏与同一份配置。
 - 旧的 `xvfb+pipe` 管线保留为回退；实测 CPU 约为 `wayland` 模式的 3 倍。
 
 ## 验证状态
 
-真机验证记录见 [最终验证](ref/verification/2026-11-20-final.md)。前三种模式已端到端跑通；`wayland` 为当前生产默认；`xorg+lease` 已验证可上屏（`xrandr` 2048x1536@59.99、实测 CPU ~6%），作为可选后端保留。
+真机验证记录见 [最终验证](ref/verification/2026-11-20-final.md)。前三种模式已端到端跑通（第四种 `xorg+lease` 另见 2026-11-20-route-a 记录）；`wayland` 为当前生产默认；`xorg+lease` 已验证可上屏（`xrandr` 2048x1536@59.99、实测 CPU ~6%），作为可选后端保留。
