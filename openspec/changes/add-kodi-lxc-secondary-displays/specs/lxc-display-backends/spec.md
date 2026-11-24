@@ -1,14 +1,21 @@
-# KoXide 副屏后端与切换
+# KoXide 副屏后端
 
 ## Purpose
 
-定义三种受支持的副屏呈现后端，以及它们对缓冲、帧生命周期和显示服务器的共同约束。
+定义四种受支持的副屏呈现后端、它们各自声明的能力（是否保留会话），以及缓冲与帧生命周期的共同约束。
 
 ## ADDED Requirements
 
-### Requirement: 三种后端必须都能上屏
+### Requirement: 四种后端必须都能上屏
 
-实现 MUST 至少支持三种模式，由 `/etc/panel-backend` 选择，共用同一块副屏与同一份配置。
+实现 MUST 至少支持四种模式，由 `/etc/panel-backend` 选择，共用同一块副屏与同一份配置。
+
+#### Scenario: xorg+lease
+
+- **WHEN** 选择 `xorg+lease`
+- **THEN** 客户端容器内的启动器接收 lease fd、清除 `FD_CLOEXEC` 后 exec `Xorg :N -masterfd <fd>`
+- **AND** 由 Xorg 的 modesetting 驱动直接驱动副屏，画面路径上没有任何拷贝
+- **AND** 该模式 MUST 在无触控、无多 X server 切换需求时使用
 
 #### Scenario: xvfb+pipe
 
@@ -26,6 +33,22 @@
 - **WHEN** 选择 `wayland`
 - **THEN** sway（wlroots）以 headless 后端常驻，Chromium 作为 Wayland 客户端渲染
 - **AND** 呈现进程用 `zwlr_export_dmabuf` 取得合成器输出的 dma-buf，导入后直接翻页（零拷贝）
+
+### Requirement: 每个后端必须声明会话保持能力
+
+实现 MUST 为每个后端声明 `session_preserving`，并在握手时告知控制端。
+
+#### Scenario: 会话保持型后端
+
+- **WHEN** 后端是 `xvfb+pipe`、`xvfb+dma` 或 `wayland`
+- **THEN** 声明 `session_preserving = true`
+- **AND** 租约被撤销后该后端 MUST 保留其客户端会话，只停止提交 KMS
+
+#### Scenario: 会话丢失型后端
+
+- **WHEN** 后端是 `xorg+lease`
+- **THEN** 声明 `session_preserving = false`
+- **AND** 租约被撤销后该 Xorg 无法恢复出图，MUST 由控制端按“会话将终止”处理
 
 ### Requirement: 扫描缓冲必须是线性的
 
@@ -52,3 +75,13 @@
 - **WHEN** 呈现进程在提交后立刻释放该帧的 dma-buf
 - **THEN** 后续 `PageFlip` 返回 `ENOENT`
 - **AND** 必须改为保留最近 2–3 帧，翻页成功后才回收旧槽
+
+### Requirement: 面板模式必须按来源尺寸选择
+
+呈现进程 MUST 根据要显示的帧尺寸选择面板模式，而不是固定使用 `modes[0]`。
+
+#### Scenario: 来源分辨率与首选模式不同
+
+- **WHEN** 合成器输出的尺寸与面板首选模式不一致
+- **THEN** 在连接器的模式表中查找同尺寸模式并使用
+- **AND** 找不到时回落到首选模式并记录警告

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-定义三种后端共用的一套归属与切换契约：同一时刻只有一个提交方，切换只转移租约，不重启显示服务器。
+定义四种后端共用的一套归属与切换契约：同一时刻只有一个提交方；会话保持型后端之间切换不重启显示服务器；会话丢失型后端必须在切换前明确告知。
 
 ## ADDED Requirements
 
@@ -21,7 +21,7 @@
 - **WHEN** 新申请到达而旧持有者的进程已不存在
 - **THEN** 出租方撤销旧租约、收回 CRTC，并把新租约交给申请者
 
-### Requirement: 切换必须保留显示服务器
+### Requirement: 会话保持型后端之间切换必须保留显示服务器
 
 模式切换 MUST NOT 重启 Xvfb 或 Wayland 合成器；只允许转移 lease 与重建呈现进程。
 
@@ -35,12 +35,27 @@
 
 - **WHEN** 反向切换
 - **THEN** sway 继续运行并保留 Chromium 会话，仅呈现进程停止提交 KMS
-- **AND** 切回后原窗口不需要重建
 
 #### Scenario: 切换超时
 
 - **WHEN** `PAUSE` 3 秒或 `GRANT` 10 秒内未完成
 - **THEN** 出租方按失败处理，保持在安全的一侧并记录原因
+
+### Requirement: 会话丢失型切换必须显式确认
+
+`xorg+lease` 的租约一旦转移，该 X 会话不可恢复；控制端 MUST 在切换前告知并取得确认。
+
+#### Scenario: 从 xorg+lease 切走
+
+- **WHEN** 当前持有者是 `xorg+lease` 且控制端请求切换
+- **THEN** 控制端 MUST 提示“该 X 会话将终止”，并仅在确认后撤销租约
+- **AND** 切换完成后原 Xorg 进程必须退出或被重建，不得继续持有失效 fd
+
+#### Scenario: 切到 xorg+lease
+
+- **WHEN** 目标后端是 `xorg+lease`
+- **THEN** 出租方授予新租约，启动器 exec 新 Xorg
+- **AND** 首帧确认 = 新 Xorg 完成首次 modeset
 
 ### Requirement: 租约丢失后必须重新申请
 
@@ -51,3 +66,9 @@
 - **WHEN** 出租方进程退出
 - **THEN** 客户端检测到连接关闭或 socket inode 变化，退出并由服务管理器重新拉起
 - **AND** 重新申请新租约，而不是复用旧 fd
+
+#### Scenario: 租约是否仍归自己
+
+- **WHEN** 客户端在 KMS 操作失败后需要判断租约状态
+- **THEN** 尝试申请新租约：成功说明旧租约已失效；返回 `BUSY` 说明租约仍归自己
+- **AND** 不得仅凭 `drmModeGetLease` 的返回值判断

@@ -1,6 +1,6 @@
 # KoXide 实施任务
 
-状态以真机实验结果为准（2026-11-20，家中 PVE）。证据见 [最终验证](ref/verification/2026-11-20-final.md)。
+状态以真机实验结果为准（2026-11-20/24，家中 PVE）。证据见 [最终验证](ref/verification/2026-11-20-final.md)。
 
 ## 1. 现状与跨容器 fd ✅
 
@@ -12,18 +12,21 @@
 ## 2. 路线实验 ✅
 
 - [x] 2.1 X11 哨兵与帧号观测：确认“PID 存活 ≠ 画面在走”，以实际扫描输出判定。
-- [x] 2.2 路线 A（客户端 Xorg `-masterfd`）：`:99` 正常、`xrandr` 报 2048x1536@59.99、可上屏；**收回租约后必须重启 Xorg，X11 会话丢失**。
+- [x] 2.2 路线 A（客户端 Xorg `-masterfd`）：`:99` 正常、`xrandr` 报 2048x1536@59.99、可上屏、CPU ~6%；**收回租约后必须重启 Xorg，X11 会话丢失**。
 - [x] 2.3 路线 B（Xvfb 常驻 + 呈现进程）：`SetCrtc`/翻页可用；全帧直拷与 pipe 持平（~17%）。
 - [x] 2.4 路线 C（Kodi 分配 DMA-BUF）：未作为主路径，dma_heap 已验证可替代。
 - [x] 2.5 恢复矩阵：A 丢失会话；B/Wayland 仅需重建呈现进程。
-- [x] 2.6 选路：保留 `xvfb+pipe`、`xvfb+dma`、`wayland` 三种，A 不作为产品形态保留。
+- [x] 2.6 选路：四种后端并存（`xorg+lease`、`xvfb+pipe`、`xvfb+dma`、`wayland`），按场景选择。
 
 ## 3. 产品化（进行中）
 
-- [x] 3.1 垫片按 HDMI 类型动态识别副屏；`/etc/panel-backend` 选择三种模式；Kodi 主屏隔离。
+- [x] 3.1 垫片按 HDMI 类型动态识别副屏；`/etc/panel-backend` 选择后端；Kodi 主屏隔离。
 - [x] 3.2 单租约 + `SO_PEERCRED` 存活判定（`BUSY` / 接管），避免多客户端互踢。
 - [x] 3.3 Wayland 后端：sway headless + `export-dmabuf` + 线性缓冲（`WLR_EGL_NO_MODIFIERS=1`），实测零拷贝约 5% CPU。
 - [x] 3.4 触摸：宿主 `EVIOCGRAB` + 按目标分流（X11 用 XTEST，Wayland 用 `zwlr_virtual_pointer`）。
-- [ ] 3.5 协商切换：实现 `PAUSE` / `REVOKE` / `GRANT` / `RESUME`，验证三种模式互切且 Xvfb/sway 不重启。
-- [ ] 3.6 帧池与翻页完成事件：所有呈现路径统一“翻页成功后才回收槽”，消除 `PageFlip ENOENT`。
-- [ ] 3.7 切换期间的主屏回归、触摸不中断、超时与失败回退的自动化用例。
+- [x] 3.5 租约失效自愈：客户端在 KMS 失败后尝试重新申请租约，成功即重建 `SetCrtc`；拔插后自动恢复出图。
+- [x] 3.6 面板模式按帧尺寸匹配（`pick_mode`），不再固定 `modes[0]`。
+- [ ] 3.7 协商切换：实现 `PAUSE` / `REVOKE` / `GRANT` / `RESUME`，验证三种会话保持型后端互切且 Xvfb/sway 不重启。
+- [ ] 3.8 会话丢失型切换：`xorg+lease` 与其他后端之间的切换确认流程与 Xorg 重建。
+- [ ] 3.9 切换期间的主屏回归、触摸不中断、超时与失败回退的自动化用例。
+- [ ] 3.10 端到端延迟测量（触摸 → 画面）与各后端性能基线纳入验收。
