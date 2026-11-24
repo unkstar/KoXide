@@ -146,10 +146,12 @@ Kodi 侧垫片是唯一的出租方：
 
 | 交付物 | 作用 |
 | --- | --- |
-| `koxide-agent`（单二进制） | `serve --backend wayland\|xvfb+pipe\|xvfb+dma\|xorg+lease`、`doctor`、`status` |
+| `koxide-agent`（单二进制，含四种后端） | `serve --backend wayland\|xvfb+pipe\|xvfb+dma\|xorg+lease`、`doctor`、`status` |
 | `/etc/koxide/agent.conf` | 后端、`panel_mode`、socket 路径、渲染参数、是否声明触摸 |
 | `koxide-agent.service` | `Restart=always`、`RestartSec=2`，退避由 agent 内部处理 |
 | `koxide-install-client` | 幂等安装：复制二进制/配置/服务、写 LXC 绑定与 cgroup 规则、enable、自动跑 `doctor` |
+
+> 后端不拆成多个二进制：部署面只有一个文件、一个 unit、一份配置；后端差异由 `--backend` 选择，公共部分（socket、租约、帧池、恢复）只实现一次。
 
 **宿主侧辅助**
 
