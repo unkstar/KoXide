@@ -129,6 +129,44 @@ Kodi 侧垫片是唯一的出租方：
 - **对齐**：各后端把自己的显示服务器配到目标尺寸（sway output mode / Xvfb -screen / xrandr）。
 - **兜底**：呈现进程仍按帧尺寸匹配模式（`pick_mode`）；找不到回 `NACK/MODE_UNSUPPORTED`。
 - **不缩放**：呈现路径不做缩放，尺寸不一致按配置错误处理并回退待机。
+- **非目标**：KoXide 不管理显示服务器内的窗口。分辨率变化后应用是否仍全屏，由客户端的 kiosk 模式、窗口管理器规则或应用自身处理；文档里只给建议，不做要求。
+
+### 15. 产品形态
+
+**Kodi 侧（最小集）**
+
+| 交付物 | 作用 |
+| --- | --- |
+| `libkoxide-panel.so` | PRELOAD 垫片：租约、源列表、自动切换、OSD、待机、控制 socket |
+| `/etc/koxide/panel.conf` | `panel_mode`、`hdmi_connector`、`osd_ms`、超时、源列表顺序 |
+| Kodi 启动环境变量 | `LD_PRELOAD=/usr/local/lib/libkoxide-panel.so`、`KOXIDE_CONF=/etc/koxide/panel.conf` |
+| `koxide-ctl` | `status` / `list` / `switch <backend>` / `standby` |
+
+**客户端容器侧**
+
+| 交付物 | 作用 |
+| --- | --- |
+| `koxide-agent`（单二进制） | `serve --backend wayland\|xvfb+pipe\|xvfb+dma\|xorg+lease`、`doctor`、`status` |
+| `/etc/koxide/agent.conf` | 后端、`panel_mode`、socket 路径、渲染参数、是否声明触摸 |
+| `koxide-agent.service` | `Restart=always`、`RestartSec=2`，退避由 agent 内部处理 |
+| `koxide-install-client` | 幂等安装：复制二进制/配置/服务、写 LXC 绑定与 cgroup 规则、enable、自动跑 `doctor` |
+
+**宿主侧辅助**
+
+`koxide-lxc-setup <ctid> --backend <...>`：修改 `/etc/pve/lxc/<id>.conf` 的绑定与设备规则（`/opt/panel`、`/dev/dri/renderD128`、`/dev/input/event*`、`/run/udev`），提示重启容器。
+
+**`doctor` 自检项**
+
+1. `/opt/panel/lease.sock` 存在且可连接；
+2. `HELLO` 版本匹配；
+3. `PANEL_INFO` 有模式表且目标模式存在；
+4. `LEASE_REQ` 结果（拿到，或 `BUSY` 并说明当前持有者）；
+5. `SetCrtc` + `PageFlip` 干跑成功；
+6. 触摸设备（仅当配置声明需要）；
+7. `/dev/dri/renderD128` 与权限（`wayland` 模式）；
+8. 配置与日志路径可写。
+
+**文档**：`docs/koxide-client-setup.md` 给出四种模式的分步指引与常见故障（socket 不通、`BUSY`、seatd 冲突、modifier 不支持、分辨率不匹配）。
 
 ## 附：实验数据
 

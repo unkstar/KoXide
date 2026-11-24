@@ -34,7 +34,7 @@
 #### Scenario: 从 wayland 切回 xvfb+dma
 
 - **WHEN** 反向切换
-- **THEN** sway 继续运行并保留 Chromium 会话，仅呈现进程停止提交 KMS
+- **THEN** sway 继续运行并保留原有 Wayland 客户端会话，仅呈现进程停止提交 KMS
 
 #### Scenario: 切换超时
 

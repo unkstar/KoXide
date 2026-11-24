@@ -104,7 +104,7 @@
 
 | 后端 | 配置点 |
 | --- | --- |
-| `wayland` | `swaymsg output HEADLESS-1 mode WxH`，Chromium 窗口同尺寸 |
+| `wayland` | `swaymsg output <name> mode WxH`（仅显示服务器；应用窗口是否铺满由用户负责） |
 | `xvfb+pipe` / `xvfb+dma` | `Xvfb -screen 0 WxHx24` |
 | `xorg+lease` | Xorg 起在租约 CRTC 上，用 `xrandr` 选目标模式 |
 
@@ -113,6 +113,8 @@
 ### 7.4 不做缩放
 
 呈现路径不做缩放：后端渲染尺寸必须等于目标模式；不一致即视为配置错误并回退到待机。
+
+> **非目标**：KoXide 不管理显示服务器内部的窗口。调整分辨率后应用是否仍然全屏，由客户端的 kiosk 模式、窗口管理器规则或应用自身处理。
 
 ## 8. 切源角标（OSD）
 

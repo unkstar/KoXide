@@ -31,7 +31,7 @@
 #### Scenario: wayland
 
 - **WHEN** 选择 `wayland`
-- **THEN** sway（wlroots）以 headless 后端常驻，Chromium 作为 Wayland 客户端渲染
+- **THEN** sway（wlroots）以 headless 后端常驻，由用户自己的 Wayland 客户端渲染
 - **AND** 呈现进程用 `zwlr_export_dmabuf` 取得合成器输出的 dma-buf，导入后直接翻页（零拷贝）
 
 ### Requirement: 每个后端必须声明会话保持能力

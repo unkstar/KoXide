@@ -30,3 +30,10 @@
 - [ ] 3.8 会话丢失型切换：`xorg+lease` 与其他后端之间的切换确认流程与 Xorg 重建。
 - [ ] 3.9 切换期间的主屏回归、触摸不中断、超时与失败回退的自动化用例。
 - [ ] 3.10 端到端延迟测量（触摸 → 画面）与各后端性能基线纳入验收。
+- [ ] 3.11 切源角标：`OSD_SHOW` 与各后端（X11 覆盖窗口 / layer-shell）实现，默认 3 s。
+- [ ] 3.12 待机画面：垫片绘制 PM5544 测试卡，无可用源时自动进入。
+- [ ] 3.13 面板分辨率：`PANEL_INFO` 与 `panel.conf`（`panel_mode`/`hdmi_connector`），各后端按目标尺寸配置显示服务器。
+- [ ] 3.14 Kodi 侧交付：`libkoxide-panel.so` + `panel.conf` + `koxide-ctl`。
+- [ ] 3.15 客户端交付：`koxide-agent`（serve/doctor/status）+ `agent.conf` + systemd 单元。
+- [ ] 3.16 `koxide-install-client` 与 `koxide-lxc-setup`：幂等安装、LXC 绑定修改可回滚、自动 doctor。
+- [ ] 3.17 `docs/koxide-client-setup.md`：四种后端的分步指引与常见故障。

@@ -17,7 +17,7 @@
    - `xorg+lease`：客户端容器内启动器接收 lease fd，exec `Xorg -masterfd`，Xorg 的 modesetting 驱动**直接驱动副屏**。零拷贝、兼容任意 X 应用，但租约转移即丢失 X 会话；用于**不需要触控、不需要多 X server 切换**的场景。
    - `xvfb+pipe`：Xvfb 常驻，采集进程把画面写入共享 FIFO，Kodi 侧垫片读帧并翻页（旧管线，兼容与回退）。
    - `xvfb+dma`：Xvfb 常驻，客户端呈现进程持有 lease，把 Xvfb 画面写入扫描缓冲并直接翻页。
-   - `wayland`：sway（wlroots，headless）常驻，Chromium 作为 Wayland 客户端渲染，呈现进程用 `zwlr_export_dmabuf` 拿到合成器输出的 dma-buf 并直接翻页。
+   - `wayland`：sway（wlroots，headless）常驻，用户自己的 Wayland 客户端渲染，呈现进程用 `zwlr_export_dmabuf` 拿到合成器输出的 dma-buf 并直接翻页。
 2. **会话保持能力随后端声明**：`xorg+lease` 不能在租约转移后保留会话；另外三种可以。切换协议据此区分“普通切换”与“会丢失会话的切换”。
 3. **协商切换**：会话保持型后端之间切换只转移 lease，**Xvfb 与 sway 都不重启**：`PAUSE` → 撤销租约 → `GRANT` → 首帧确认。与 `xorg+lease` 之间的切换按第 2 条区别处理。
 4. **触摸**：宿主独占（`EVIOCGRAB`）触摸设备后按目标容器分流。X11 目标用 XTEST 注入；Wayland 目标用 `zwlr_virtual_pointer_v1` 注入，不依赖 libinput/session。
@@ -30,6 +30,7 @@
 - `lxc-display-backends` 规定四种后端的责任划分、会话保持能力、线性缓冲要求与帧生命周期。[后端规格](specs/lxc-display-backends/spec.md)
 - `x11-session-recovery` 规定常驻显示服务器模型、租约丢失后的恢复等级与选路门槛。[恢复规格](specs/x11-session-recovery/spec.md)
 - `secondary-output-control` 规定枚举、独占、协商消息与会话丢失型切换的边界。[控制规格](specs/secondary-output-control/spec.md)
+- `client-provisioning` 规定 Kodi 侧与客户端容器各自的安装形态、自检与可操作指引。[接入规格](specs/client-provisioning/spec.md)
 
 ## Impact
 
