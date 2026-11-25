@@ -109,6 +109,17 @@ static int kx_hello(void) {
 static int g_bg = 0;
 
 
+static void kx_poll_wait(int s, int ms) {
+    struct pollfd pf = { s, POLLIN, 0 };
+    if (poll(&pf, 1, ms) <= 0) return;
+    uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl); int fd = -1;
+    if (kxp_recv(s, &t, &r, pl, &len, &fd) <= 0) return;
+    if (t == KXP_PING) kxp_send(s, KXP_PONG, r, NULL, 0, -1);
+    if (t == KXP_PAUSE_REQ) { struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = r; a.status = KXP_OK; kxp_send(s, KXP_PAUSE_ACK, r, &a, sizeof(a), -1); g_bg = 1; }
+    if (t == KXP_RESUME) g_bg = 0;
+    if (fd >= 0) close(fd);
+}
+
 static int kx_lease(int s, uint32_t *conn, uint32_t *crtc, drmModeModeInfo *mode) {
     struct kxp_lease_req rq; memset(&rq, 0, sizeof(rq));
     rq.panel_id = 0; rq.backend_id = 1;
@@ -252,7 +263,7 @@ int main(int argc, char **argv) {
         if (s < 0) { s = kx_hello(); if (s < 0) { sleep(1); continue; } }
         uint32_t conn = 0, crtc = 0; drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
         int drmfd = kx_lease(s, &conn, &crtc, &mode);
-        if (drmfd < 0) { usleep(500000); continue; }  /* 保持连接，等待租约（NACK 后仍保持注册） */
+        if (drmfd < 0) { kx_poll_wait(s, 5000); continue; }  /* 保持连接，等待租约（NACK 后仍保持注册） */
 
 
         if (probe_solid) {

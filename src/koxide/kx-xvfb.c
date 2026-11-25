@@ -156,6 +156,7 @@ int main(int argc, char **argv) {
     }
     kxlog(2, "connected fd=%d", s);
     struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
+  retry_lease:
     for (;;) {
         kxlog(3, "lease: requesting");
         int lr = kx_lease_req(s, &li);
@@ -242,7 +243,9 @@ int main(int argc, char **argv) {
     if (0) draw_osd(bufs[cur].map, w, h, bufs[cur].pitch, "INPUT: XVFB", 3);
     kxlog(2, "step: setcrtc");
     if (drmModeSetCrtc(li.drm_fd, li.crtc_id, bufs[cur].fb, 0, 0, &li.conn_id, 1, &mode)) {
-        kxlog(0, "SetCrtc failed errno=%d", errno); return 1;
+        kxlog(0, "SetCrtc failed errno=%d (释放后重新申请)", errno);
+        close(li.drm_fd); li.drm_fd = -1;
+        goto retry_lease;
     }
     kxlog(2, "SetCrtc ok fb=%u", bufs[cur].fb);
     {

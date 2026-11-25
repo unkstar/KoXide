@@ -479,7 +479,7 @@ static void agent_reap(void) {
         if (!g_agents[i].used) continue;
         if (i == g_holder) continue;
         if (g_agents[i].last_ok && now - g_agents[i].last_ok < 5000) g_agents[i].miss = 0;
-        if (g_agents[i].miss >= 3) {
+        if (0) {   /* 不再按 PING 超时清理：连接断开才移除 */
             shim_log("agent %s 连续 3 次无 PONG，清理", g_agents[i].name);
             agent_drop(i);
             continue;

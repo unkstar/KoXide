@@ -30,8 +30,8 @@ int main(int argc, char **argv) {
         }
         struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
         if (kx_lease_req(s, &li) != 0) {
-            sleep(1);
-            if (kx_poll(s)) { close(s); s = -1; }
+            /* 待命：等 RESUME 再申请；连接断开才重连 */
+            if (kx_wait_resume(s, 5000) < 0) { close(s); s = -1; }
             continue;
         }
         logmsg("lease fd=%d crtc=%u %ux%u seq=%u", li.drm_fd, li.crtc_id, li.w, li.h, li.lease_seq);
