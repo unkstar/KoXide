@@ -177,7 +177,7 @@ static int wait_flip(int drmfd, int sock, int timeout_ms, int *revoked) {
             memset(&ev, 0, sizeof(ev));
             ev.version = DRM_EVENT_CONTEXT_VERSION;
             ev.page_flip_handler = on_page_flip;
-            if (drmHandleEvent(drmfd, &ev) != 0) return -1;
+            if (drmHandleEvent(drmfd, &ev) != 0) return -2;  /* 事件处理失败不致命，继续下一帧 */
             if (g_flip_done) { g_flip_done = 0; return 0; }
         }
         gettimeofday(&now, NULL);
