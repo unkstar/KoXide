@@ -233,10 +233,13 @@ static void draw_standby(void) {
                 double sc = sx < sy ? sx : sy;
                 int dw = (int)(g_pm_w * sc), dh = (int)(g_pm_h * sc);
                 int ox = ((int)g_w - dw) / 2, oy = ((int)g_h - dh) / 2;
-                int bar_h = (int)(dh * 0.075);
-                int scale = bar_h / 7;
-                if (scale < 2) scale = 2;
-                int text_w = 7 * 6 * scale;
+                int bar_w = (int)(dw * 0.22);
+                int bar_h = (int)(dh * 0.070);
+                int scale_w = bar_w / (7 * 6 - 1);
+                int scale_h = bar_h / 7;
+                int scale = scale_w < scale_h ? scale_w : scale_h;
+                if (scale < 1) scale = 1;
+                int text_w = (7 * 6 - 1) * scale;
                 int tx = ox + dw / 2 - text_w / 2;
                 int ty = oy + (int)(dh * 0.128) - (7 * scale) / 2;
                 draw_text(tx, ty, scale, "STANDBY", 255, 255, 255);
