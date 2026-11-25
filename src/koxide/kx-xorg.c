@@ -18,12 +18,14 @@ static void logmsg(const char *fmt, ...) {
 
 int main(int argc, char **argv) {
     const char *disp = ":1";
+    const char *aname = "xorg-lease";
+    for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--name")) aname = argv[i + 1];
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--display") && i + 1 < argc) disp = argv[++i];
 
     int s = -1;
     for (;;) {
         if (s < 0) {
-            s = kx_connect("xorg-lease");
+            s = kx_connect(aname);
             if (s < 0) { logmsg("connect failed errno=%d", errno); sleep(1); continue; }
         }
         struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
@@ -55,8 +57,7 @@ int main(int argc, char **argv) {
                 logmsg("lease revoked -> stop Xorg");
                 kill(pid, SIGTERM);
                 waitpid(pid, &st, 0);
-                close(s); s = -1;
-                break;
+                break;   /* 保持连接，下一个循环继续申请 */
             }
             usleep(200000);
         }

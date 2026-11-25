@@ -128,6 +128,8 @@ int main(int argc, char **argv) {
     int fps = 30;
     int use_dma = 0;
     int no_shm = 0;
+    const char *aname = "xvfb-pipe";
+    for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--name")) aname = argv[i + 1];
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--display") && i + 1 < argc) disp = argv[++i];
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
@@ -147,7 +149,7 @@ int main(int argc, char **argv) {
     int s = -1;
     for (;;) {
         kxlog(3, "connect: trying");
-        s = kx_connect("xvfb-pipe");
+        s = kx_connect(aname);
         if (s >= 0) break;
         kxlog(2, "connect failed errno=%d", errno);
         sleep(1);
@@ -160,7 +162,7 @@ int main(int argc, char **argv) {
         if (lr == 0) break;
         kxlog(2, "lease failed errno=%d", errno);
         sleep(1);
-        if (kx_poll(s)) { close(s); s = kx_connect("xvfb-pipe"); if (s < 0) sleep(1); }
+        if (kx_poll(s)) { /* 撤销：保持同一连接，继续申请，避免从注册表消失 */ }
     }
     kxlog(2, "lease crtc=%u %ux%u seq=%u", li.crtc_id, li.w, li.h, li.lease_seq);
 
