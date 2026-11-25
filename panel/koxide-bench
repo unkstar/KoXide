@@ -1,0 +1,11 @@
+#!/bin/bash
+# koxide-bench — 从日志抽取各后端的帧率统计，形成性能基线
+set -u
+echo "== wayland（panel-present 日志）"
+grep -hE "stats flips=" /var/log/panel-present.log 2>/dev/null | tail -3 || echo "  无数据"
+echo
+echo "== xvfb / dma（kx-xvfb 日志）"
+grep -hE "stats flips=" /var/log/kx-xvfb.log 2>/dev/null | tail -3 || echo "  无数据"
+echo
+echo "== 当前租约与帧序号"
+/usr/local/bin/koxide-ctl status 2>/dev/null | sed -n "s/^lease *: */lease: /p;s/^holder *: */holder: /p;s/^frames *: */frames: /p"

@@ -1,0 +1,38 @@
+#!/bin/bash
+# koxide-selftest — 切换冒烟测试：列出源、逐个切换、验证持有者变化、最后切回原源
+set -u
+CTL=/usr/local/bin/koxide-ctl
+PASS=0; FAIL=0
+ok()   { echo "PASS $*"; PASS=$((PASS+1)); }
+bad()  { echo "FAIL $*"; FAIL=$((FAIL+1)); }
+
+status_out() { $CTL status 2>/dev/null; }
+holder()     { status_out | sed -n "s/^holder *: *//p" | head -1; }
+agents()     { status_out | sed -n "s/^[[:space:]]*-[[:space:]]*//p"; }
+
+out=$(status_out)
+[ -n "$out" ] && ok "koxide-ctl status 有响应" || { bad "koxide-ctl status 无响应"; exit 1; }
+lease=$(echo "$out" | sed -n "s/^lease *: *//p" | head -1)
+case "$lease" in active*) ok "租约 active";; *) bad "租约状态: $lease";; esac
+
+orig=$(holder)
+echo "当前持有者: ${orig:-<none>}"
+list=$(agents)
+count=$(echo "$list" | grep -c . || true)
+echo "已注册源 ($count): $(echo $list | tr "\n" " ")"
+[ "$count" -ge 1 ] && ok "至少一个已注册源" || bad "没有已注册源"
+
+for a in $list; do
+  $CTL switch "$a" >/dev/null 2>&1
+  sleep 4
+  h=$(holder)
+  if [ "$h" = "$a" ]; then ok "切换到 $a（holder=$h）"; else bad "切换到 $a 失败（holder=$h）"; fi
+done
+
+if [ -n "$orig" ]; then
+  $CTL switch "$orig" >/dev/null 2>&1; sleep 4
+  [ "$(holder)" = "$orig" ] && ok "切回 $orig" || bad "切回 $orig 失败（holder=$(holder)）"
+fi
+
+echo "---- 结果: PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" -eq 0 ]

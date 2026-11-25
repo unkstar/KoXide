@@ -45,12 +45,27 @@ echo "== 重载 systemd"
 systemctl daemon-reload
 
 if [ "$RESTART" = "1" ]; then
+  echo "== 清理遗留 presenter"
+  pkill -9 -f "wl-present" 2>/dev/null || true
+  pkill -9 -f "kx-xvfb" 2>/dev/null || true
+  pkill -9 -f "kx-xorg" 2>/dev/null || true
+  sleep 1
+
   echo "== 启动"
   if systemctl is-enabled koxide-agent >/dev/null 2>&1; then
     systemctl start koxide-agent
   else
     systemctl start panel-display 2>/dev/null || true
-    systemctl start panel-present 2>/dev/null || true
+    # 等待 sway 的 wayland socket，避免 presenter 抢跑后立刻退出
+    for i in $(seq 1 40); do
+      [ -S /tmp/xdg/wayland-1 ] && break
+      sleep 0.5
+    done
+    if [ -S /tmp/xdg/wayland-1 ]; then
+      systemctl start panel-present 2>/dev/null || true
+    else
+      echo "警告：30 秒内未等到 /tmp/xdg/wayland-1，跳过 panel-present"
+    fi
   fi
 fi
 

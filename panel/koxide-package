@@ -27,7 +27,7 @@ done
 [ -e "$FROM/libkoxide-panel.so" ] && install -m 0644 "$FROM/libkoxide-panel.so" "$STAGE/lib/" || echo "  警告：缺少垫片"
 
 echo "== 收集脚本/单元/文档"
-for s in panel-display.sh panel-present.sh panel-xvfb-run.sh panel-xinject-run.sh; do
+for s in panel-display.sh panel-present.sh panel-xvfb-run.sh panel-xinject-run.sh koxide-selftest koxide-bench; do
   [ -e "$REPO/panel/$s" ] && install -m 0755 "$REPO/panel/$s" "$STAGE/bin/$s"
 done
 [ -e "$REPO/panel/install.sh" ] && install -m 0755 "$REPO/panel/install.sh" "$STAGE/install.sh"
