@@ -1,4 +1,4 @@
-/* kx-xorg — xorg+lease：取得租约后把 master fd 交给 Xorg（-masterfd），零拷贝直驱 CRTC */
+/* kx-xorg — xorg+lease：取得租约后 fork/exec Xorg(-masterfd)；切走时 Xorg 退出，切回时自动重启 */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,7 +6,9 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
+#include <sys/wait.h>
 #include "kx_lease.h"
 
 static void logmsg(const char *fmt, ...) {
@@ -20,29 +22,45 @@ int main(int argc, char **argv) {
 
     int s = -1;
     for (;;) {
-        s = kx_connect("xorg-lease");
-        if (s >= 0) break;
-        logmsg("connect failed errno=%d", errno);
+        if (s < 0) {
+            s = kx_connect("xorg-lease");
+            if (s < 0) { logmsg("connect failed errno=%d", errno); sleep(1); continue; }
+        }
+        struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
+        if (kx_lease_req(s, &li) != 0) {
+            sleep(1);
+            if (kx_poll(s)) { close(s); s = -1; }
+            continue;
+        }
+        logmsg("lease fd=%d crtc=%u %ux%u seq=%u", li.drm_fd, li.crtc_id, li.w, li.h, li.lease_seq);
+
+        int flags = fcntl(li.drm_fd, F_GETFD);
+        if (flags >= 0) fcntl(li.drm_fd, F_SETFD, flags & ~FD_CLOEXEC);
+
+        char fdstr[16];
+        snprintf(fdstr, sizeof(fdstr), "%d", li.drm_fd);
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/usr/bin/Xorg", "Xorg", disp, "-masterfd", fdstr, "-noreset", "-nolisten", "tcp", (char *)NULL);
+            logmsg("exec Xorg failed errno=%d", errno);
+            _exit(127);
+        }
+        logmsg("Xorg started pid=%d on %s", (int)pid, disp);
+
+        for (;;) {
+            int st = 0;
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid) { logmsg("Xorg exited status=%d", st); break; }
+            if (kx_poll(s)) {
+                logmsg("lease revoked -> stop Xorg");
+                kill(pid, SIGTERM);
+                waitpid(pid, &st, 0);
+                close(s); s = -1;
+                break;
+            }
+            usleep(200000);
+        }
+        if (li.drm_fd >= 0) close(li.drm_fd);
         sleep(1);
     }
-    struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
-    for (;;) {
-        if (kx_lease_req(s, &li) == 0) break;
-        logmsg("lease busy, retrying");
-        sleep(1);
-        if (kx_poll(s)) { close(s); s = kx_connect("xorg-lease"); if (s < 0) sleep(1); }
-    }
-    logmsg("lease fd=%d crtc=%u %ux%u seq=%u", li.drm_fd, li.crtc_id, li.w, li.h, li.lease_seq);
-
-    /* fd 必须可继承：清掉 CLOEXEC */
-    int flags = fcntl(li.drm_fd, F_GETFD);
-    if (flags >= 0) fcntl(li.drm_fd, F_SETFD, flags & ~FD_CLOEXEC);
-
-    char fdstr[16];
-    snprintf(fdstr, sizeof(fdstr), "%d", li.drm_fd);
-    /* 保持 socket 打开，便于垫片跟踪存活 */
-    logmsg("exec Xorg %s -masterfd %s", disp, fdstr);
-    execl("/usr/bin/Xorg", "Xorg", disp, "-masterfd", fdstr, "-noreset", "-nolisten", "tcp", (char *)NULL);
-    logmsg("exec failed errno=%d", errno);
-    return 1;
 }

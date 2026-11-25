@@ -432,7 +432,7 @@ static void *render_thread(void *arg) {
 
 /* ---- DRM lease 服务：二进制协议 v1，多 agent 注册 + 切换 ---- */
 #define MAX_AGENTS 8
-struct agent { int fd; char name[32]; int used; int reg; unsigned long last_ok; };
+struct agent { int fd; char name[32]; int used; int reg; int miss; unsigned long last_ok; };
 static void agent_drop(int i);
 static void agent_drop_by_name(const char *name, int keep);
 static struct agent g_agents[MAX_AGENTS];
@@ -472,16 +472,17 @@ static void agent_reap(void) {
     static unsigned long last = 0;
     unsigned long now = now_ms_local_shim();
     if (last == 0) last = now;
-    if (now - last < 2000) return;
+    if (now - last < 3000) return;
     last = now;
     for (int i = 0; i < MAX_AGENTS; i++) {
         if (!g_agents[i].used) continue;
         if (i == g_holder) continue;
-        if (now - g_agents[i].last_ok > 6000) {
-            shim_log("agent %s 无响应，清理", g_agents[i].name);
+        if (g_agents[i].miss >= 3) {
+            shim_log("agent %s 连续 3 次无 PONG，清理", g_agents[i].name);
             agent_drop(i);
             continue;
         }
+        g_agents[i].miss++;
         kxp_send(g_agents[i].fd, KXP_PING, 0, NULL, 0, -1);
     }
 }
@@ -627,6 +628,10 @@ static void handle_msg(int i, uint8_t type, uint32_t req, uint8_t *pl, uint32_t 
     }
     case KXP_LEASE_REQ:
         if (fd < 0) break;
+        if (g_preferred[0] && agent_index(g_preferred) < 0) {
+            shim_log("preferred 目标已不在（%s），清除 preferred", g_preferred);
+            g_preferred[0] = 0;
+        }
         if (!g_conn_id) {
             struct kxp_nack n; memset(&n, 0, sizeof(n)); n.req_id = req; n.error = KXP_NO_PANEL;
             kxp_send(fd, KXP_NACK, req, &n, sizeof(n), -1);

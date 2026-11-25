@@ -108,6 +108,7 @@ static int kx_hello(void) {
 
 static int g_bg = 0;
 
+
 static int kx_lease(int s, uint32_t *conn, uint32_t *crtc, drmModeModeInfo *mode) {
     struct kxp_lease_req rq; memset(&rq, 0, sizeof(rq));
     rq.panel_id = 0; rq.backend_id = 1;
@@ -120,6 +121,14 @@ static int kx_lease(int s, uint32_t *conn, uint32_t *crtc, drmModeModeInfo *mode
         uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl); int fd = -1;
         int n = kxp_recv(s, &type, &req, pl, &len, &fd);
         if (n <= 0) { fprintf(stderr, "lease recv=%d\n", n); return -1; }
+        if (type == KXP_PAUSE_REQ) {
+            struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;
+            kxp_send(s, KXP_PAUSE_ACK, req, &a, sizeof(a), -1);
+            g_bg = 1;
+            kxlog(2, "PAUSE: 进入后台");
+            continue;
+        }
+        if (type == KXP_RESUME) { g_bg = 0; kxlog(2, "RESUME: 回前台"); break; }
         if (type == KXP_PANEL_INFO) continue;
         if (type == KXP_NACK) { struct kxp_nack *nk = (void *)pl; fprintf(stderr, "lease nack err=%u\n", nk->error); return -1; }
         if (type == KXP_LEASE_GRANT && fd >= 0) {

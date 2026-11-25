@@ -72,6 +72,7 @@ struct buf { uint32_t handle, fb, pitch; uint64_t size; uint8_t *map; struct gbm
 
 static int make_buf_gbm(struct gbm_device *gbm, int drmfd, uint32_t w, uint32_t h, struct buf *b) {
     b->bo = gbm_bo_create(gbm, w, h, GBM_FORMAT_XRGB8888, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
+    if (!bo) { kxlog(0, "gbm_bo_create failed"); return -1; }
     if (!b->bo) return -1;
     b->pitch = gbm_bo_get_stride(b->bo);
     int fd = gbm_bo_get_fd(b->bo);
@@ -153,7 +154,6 @@ int main(int argc, char **argv) {
     kxlog(2, "connected fd=%d", s);
     struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
     for (;;) {
-        if (kx_bg) { usleep(200000); kx_poll(s); continue; }
         kxlog(3, "lease: requesting");
         int lr = kx_lease_req(s, &li);
         if (lr == 0) break;
@@ -171,7 +171,7 @@ int main(int argc, char **argv) {
         XImage *img = NULL;
     XShmSegmentInfo shm;
         img = XShmCreateImage(dpy, DefaultVisual(dpy, scr), (unsigned)DefaultDepth(dpy, scr), ZPixmap, NULL, &shm, w, h);
-        if (!img) { kxlog(0, "XShmCreateImage failed"); return 1; }
+        if (!img) { kxlog(0, "XShmCreateImage failed -> fallback to XGetImage"); no_shm = 1; }
         shm.shmid = shmget(IPC_PRIVATE, (size_t)img->bytes_per_line * img->height, IPC_CREAT | 0600);
         if (shm.shmid < 0) { kxlog(0, "shmget failed"); return 1; }
         img->data = (char *)shmat(shm.shmid, NULL, 0);
@@ -179,6 +179,7 @@ int main(int argc, char **argv) {
         if (!XShmAttach(dpy, &shm)) { kxlog(0, "XShmAttach failed"); return 1; }
     }
 
+    kxlog(2, "step: alloc bufs");
     struct buf bufs[2];
     struct gbm_device *gbm = NULL;
     if (use_dma) {
@@ -196,29 +197,45 @@ int main(int argc, char **argv) {
     drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
     {
         drmModeResPtr res = drmModeGetResources(li.drm_fd);
-        if (res) {
-            for (int i = 0; i < res->count_connectors && !mode.hdisplay; i++) {
-                drmModeConnectorPtr c = drmModeGetConnector(li.drm_fd, res->connectors[i]);
-                if (!c) continue;
-                if (c->connector_id == li.conn_id && c->count_modes) {
-                    for (int k = 0; k < c->count_modes; k++)
-                        if (c->modes[k].hdisplay == w && c->modes[k].vdisplay == h) { mode = c->modes[k]; break; }
-                }
-                drmModeFreeConnector(c);
+        if (!res) { kxlog(0, "drmModeGetResources failed errno=%d", errno); return 1; }
+        for (int i = 0; i < res->count_connectors && !mode.hdisplay; i++) {
+            drmModeConnectorPtr c = drmModeGetConnector(li.drm_fd, res->connectors[i]);
+            if (!c) continue;
+            if (c->connector_id == li.conn_id && c->count_modes) {
+                for (int k = 0; k < c->count_modes; k++)
+                    if (c->modes[k].hdisplay == w && c->modes[k].vdisplay == h) { mode = c->modes[k]; break; }
+                if (!mode.hdisplay) mode = c->modes[0];
             }
-            drmModeFreeResources(res);
+            drmModeFreeConnector(c);
         }
+        drmModeFreeResources(res);
     }
-    if (!mode.hdisplay) { mode.hdisplay = (uint16_t)w; mode.vdisplay = (uint16_t)h; }
+    if (!mode.hdisplay) { kxlog(0, "no matching mode for %ux%u", w, h); return 1; }
+    kxlog(2, "mode %ux%u clock=%u", mode.hdisplay, mode.vdisplay, mode.clock);
 
     int cur = 0;
     if (no_shm) {
         XImage *im0 = XGetImage(dpy, root, 0, 0, (unsigned)w, (unsigned)h, AllPlanes, ZPixmap);
-        if (im0) { for (int y = 0; y < (int)h; y++) memcpy(bufs[cur].map + (size_t)y * bufs[cur].pitch, im0->data + (size_t)y * im0->bytes_per_line, (size_t)w * 4); XDestroyImage(im0); }
-    } else XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
-    for (int y = 0; y < (int)h; y++)
-        memcpy(bufs[cur].map + (size_t)y * bufs[cur].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
-    draw_osd(bufs[cur].map, w, h, bufs[cur].pitch, "INPUT: XVFB", 3);
+        if (!im0) kxlog(0, "XGetImage failed");
+        if (im0 && bufs[cur].map) {
+            size_t bytes = (size_t)w * 4;
+            if (bytes > (size_t)im0->bytes_per_line) bytes = (size_t)im0->bytes_per_line;
+            if (bytes > bufs[cur].pitch) bytes = bufs[cur].pitch;
+            int rows = (int)h; if (im0->height < rows) rows = im0->height;
+            for (int y = 0; y < rows; y++) memcpy(bufs[cur].map + (size_t)y * bufs[cur].pitch, im0->data + (size_t)y * im0->bytes_per_line, bytes);
+            kxlog(2, "first frame copied bytes=%zu", bytes);
+        }
+        if (im0) XDestroyImage(im0);
+        kxlog(2, "step: image freed");
+    } else {
+        XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
+        if (img && bufs[cur].map) {
+            for (int y = 0; y < (int)h; y++)
+                memcpy(bufs[cur].map + (size_t)y * bufs[cur].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
+        }
+    }
+    if (0) draw_osd(bufs[cur].map, w, h, bufs[cur].pitch, "INPUT: XVFB", 3);
+    kxlog(2, "step: setcrtc");
     if (drmModeSetCrtc(li.drm_fd, li.crtc_id, bufs[cur].fb, 0, 0, &li.conn_id, 1, &mode)) {
         kxlog(0, "SetCrtc failed errno=%d", errno); return 1;
     }
@@ -239,11 +256,14 @@ int main(int argc, char **argv) {
         if (no_shm) {
             XImage *im1 = XGetImage(dpy, root, 0, 0, (unsigned)w, (unsigned)h, AllPlanes, ZPixmap);
             if (im1) { for (int y = 0; y < (int)h; y++) memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, im1->data + (size_t)y * im1->bytes_per_line, (size_t)w * 4); XDestroyImage(im1); }
-        } else XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
-        for (int y = 0; y < (int)h; y++)
-            memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
+        } else {
+            XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
+            if (img)
+                for (int y = 0; y < (int)h; y++)
+                    memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
+        }
         if (now_ms() < osd_until) {
-            draw_osd(bufs[next].map, w, h, bufs[next].pitch, "INPUT: XVFB", 3);
+            if (0) draw_osd(bufs[next].map, w, h, bufs[next].pitch, "INPUT: XVFB", 3);
         }
         if (drmModePageFlip(li.drm_fd, li.crtc_id, bufs[next].fb, DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0) {
             frames++;
@@ -251,8 +271,13 @@ int main(int argc, char **argv) {
             if (wr == -1) { kxlog(1, "revoked during flip"); break; }
             cur = next;
         } else {
-            kxlog(0, "PageFlip failed errno=%d", errno);
-            wait_flip(li.drm_fd, s, 100);
+            /* PageFlip 在租约 fd 上可能不被支持：退化为 SetCrtc 刷新 */
+            if (drmModeSetCrtc(li.drm_fd, li.crtc_id, bufs[next].fb, 0, 0, &li.conn_id, 1, &mode) == 0) {
+                frames++; cur = next;
+            } else {
+                kxlog(0, "SetCrtc(fallback) failed errno=%d", errno);
+            }
+            wait_flip(li.drm_fd, s, 50);
         }
         unsigned long el = now_ms() - t0;
         if (el >= 30000) {
