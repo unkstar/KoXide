@@ -7,5 +7,10 @@ echo
 echo "== xvfb / dma（kx-xvfb 日志）"
 grep -hE "stats flips=" /var/log/kx-xvfb.log 2>/dev/null | tail -3 || echo "  无数据"
 echo
-echo "== 当前租约与帧序号"
+echo "== 帧时间（1/fps，仅反映呈现节拍，不含触摸→合成延迟）"
 /usr/local/bin/koxide-ctl status 2>/dev/null | sed -n "s/^lease *: */lease: /p;s/^holder *: */holder: /p;s/^frames *: */frames: /p"
+awk '
+/stats flips=/ {
+  for (i = 1; i <= NF; i++) if ($i ~ /\(.*fps\)/) { gsub(/[()]/,"",$i); fps=$i }
+  if (fps > 0) printf "  最近一档: %.1f fps, 帧时间 %.1f ms\n", fps, 1000.0/fps
+}' /var/log/panel-present.log /var/log/kx-xvfb.log 2>/dev/null | tail -2
