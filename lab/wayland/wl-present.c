@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <poll.h>
+#include <sys/time.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <wayland-client.h>
@@ -135,6 +136,38 @@ static int kx_poll(int s, int *revoked) {
     }
 }
 
+static volatile int g_flip_done = 0;
+
+static void on_page_flip(int fd, unsigned int seq, unsigned int tv_sec, unsigned int tv_usec, void *data) {
+    (void)fd; (void)seq; (void)tv_sec; (void)tv_usec; (void)data;
+    g_flip_done = 1;
+}
+
+/* 等上一帧的 flip 完成事件（vsync 节奏）；同时处理租约 socket */
+static int wait_flip(int drmfd, int sock, int timeout_ms, int *revoked) {
+    struct timeval t0, now;
+    gettimeofday(&t0, NULL);
+    for (;;) {
+        struct pollfd pf[2];
+        pf[0].fd = drmfd; pf[0].events = POLLIN; pf[0].revents = 0;
+        pf[1].fd = sock;  pf[1].events = POLLIN; pf[1].revents = 0;
+        int n = poll(pf, 2, 20);
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (pf[1].revents & POLLIN) { kx_poll(sock, revoked); if (*revoked) return -1; }
+        if (pf[0].revents & POLLIN) {
+            drmEventContext ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.version = DRM_EVENT_CONTEXT_VERSION;
+            ev.page_flip_handler = on_page_flip;
+            if (drmHandleEvent(drmfd, &ev) != 0) return -1;
+            if (g_flip_done) { g_flip_done = 0; return 0; }
+        }
+        gettimeofday(&now, NULL);
+        long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_usec - t0.tv_usec) / 1000;
+        if (ms > timeout_ms) return -2;
+    }
+}
+
 static void slot_release(int drmfd, struct slot *s) {
     if (s->fr) { zwlr_export_dmabuf_frame_v1_destroy(s->fr); s->fr = NULL; }
     if (s->fb) { drmModeRmFB(drmfd, s->fb); s->fb = 0; }
@@ -221,15 +254,16 @@ int main(int argc, char **argv) {
                     printf("SetCrtc ok fb=%u\n", fb);
                 } else printf("SetCrtc failed rc=%d errno=%d\n", krc, errno);
             } else {
-                for (int t = 0; t < 4; t++) {
-                    krc = drmModePageFlip(drmfd, crtc, fb, 0, NULL);
-                    if (krc == 0 || errno != EBUSY) break;
-                    usleep(2000);
+                krc = drmModePageFlip(drmfd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
+                if (krc == 0) {
+                    g_frame_seq++;
+                    int w = wait_flip(drmfd, s, 200, &revoked);
+                    if (w == -1) break;
+                } else if (errno != EBUSY) {
+                    printf("PageFlip failed rc=%d errno=%d\n", krc, errno);
                 }
-                if (krc == 0) g_frame_seq++;
-                else if (errno != EBUSY) printf("PageFlip failed rc=%d errno=%d\n", krc, errno);
             }
-            if (krc != 0 && errno == EBUSY) { idx = (idx + 1) % POOL; usleep(frame_us); continue; }
+            if (krc != 0 && errno == EBUSY) { int rv = 0; wait_flip(drmfd, s, 100, &rv); if (rv) break; idx = (idx + 1) % POOL; continue; }
             if (krc != 0) {
                 printf("lease lost, re-acquiring\n");
                 for (int k = 0; k < POOL; k++) { slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
