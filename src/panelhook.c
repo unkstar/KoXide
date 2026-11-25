@@ -477,6 +477,7 @@ static void agent_reap(void) {
     for (int i = 0; i < MAX_AGENTS; i++) {
         if (!g_agents[i].used) continue;
         if (i == g_holder) continue;
+        if (g_agents[i].last_ok && now - g_agents[i].last_ok < 5000) g_agents[i].miss = 0;
         if (g_agents[i].miss >= 3) {
             shim_log("agent %s 连续 3 次无 PONG，清理", g_agents[i].name);
             agent_drop(i);

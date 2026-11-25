@@ -175,3 +175,19 @@ koxide-agent status          # backend / fps / 当前 presenter / 租约
 | PageFlip 返回 ENOENT | 租约 fd 上翻页不被支持 | 退化为 drmModeSetCrtc 刷新 |
 | --no-shm / --dma 段错误 | img 为 NULL 仍被解引用 | 判空并回退 XGetImage 路径 |
 | xvfb+dma 在容器内崩溃 | 容器只有 renderD128、无 card 设备 | 需要真实 DRM card；gbm 失败时明确报错 |
+
+## 各后端的实测结论（新协议下）
+
+| 后端 | 启动方式 | 备注 |
+|---|---|---|
+| wayland | panel-present + wl-present --name wayland | 双向往返稳定，60fps |
+| xvfb+pipe | kx-xvfb --display :99 --fps 20 --no-shm | 需真实 mode，PageFlip 失败时退化 SetCrtc |
+| xorg+lease | kx-xorg --display :1 | supervisor 循环：撤销时停 Xorg，切回自动重启 |
+| xvfb+dma | kx-xvfb --display :99 --dma --no-shm | 必须加 --no-shm，否则容器 /dev/shm 不足会 shmget failed |
+
+容器需要透传 DRM 卡（`pct set 211 -dev1 /dev/dri/card1,gid=104`），GBM 优先打开 card1。
+
+## 已知遗留
+
+- `panel-present` 快速重启时，垫片列表会短暂出现多条同名记录（去重会保护持有者，不影响功能）；
+- 重启顺序必须是 `panel-display` → 等 socket 可用 → `panel-present`，否则 presenter 连不上 stale sway socket。

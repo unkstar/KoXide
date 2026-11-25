@@ -72,24 +72,25 @@ struct buf { uint32_t handle, fb, pitch; uint64_t size; uint8_t *map; struct gbm
 
 static int make_buf_gbm(struct gbm_device *gbm, int drmfd, uint32_t w, uint32_t h, struct buf *b) {
     b->bo = gbm_bo_create(gbm, w, h, GBM_FORMAT_XRGB8888, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
-    if (!bo) { kxlog(0, "gbm_bo_create failed"); return -1; }
-    if (!b->bo) return -1;
+    if (!b->bo) { kxlog(0, "gbm_bo_create failed"); return -1; }
     b->pitch = gbm_bo_get_stride(b->bo);
     int fd = gbm_bo_get_fd(b->bo);
-    if (fd < 0) return -1;
-    if (drmPrimeFDToHandle(drmfd, fd, &b->handle)) { close(fd); return -1; }
+    if (fd < 0) { kxlog(0, "gbm_bo_get_fd failed"); return -1; }
+    if (drmPrimeFDToHandle(drmfd, fd, &b->handle)) { kxlog(0, "PrimeFDToHandle failed errno=%d", errno); close(fd); return -1; }
     uint32_t hs[4] = { b->handle, 0, 0, 0 }, ps[4] = { b->pitch, 0, 0, 0 }, os[4] = { 0, 0, 0, 0 };
     uint64_t mod = gbm_bo_get_modifier(b->bo);
     int rc;
     if (mod == 0 || mod == 0xffffffffffffffffULL) rc = drmModeAddFB2(drmfd, w, h, GBM_FORMAT_XRGB8888, hs, ps, os, &b->fb, 0);
     else { uint64_t mods[4] = { mod, 0, 0, 0 }; rc = drmModeAddFB2WithModifiers(drmfd, w, h, GBM_FORMAT_XRGB8888, hs, ps, os, mods, &b->fb, DRM_MODE_FB_MODIFIERS); }
     close(fd);
-    if (rc) return -1;
+    if (rc) { kxlog(0, "AddFB2 failed rc=%d errno=%d", rc, errno); return -1; }
     void *map = NULL; uint32_t stride = 0;
     void *ptr = gbm_bo_map(b->bo, 0, 0, w, h, GBM_BO_TRANSFER_WRITE, &stride, &map);
-    if (!ptr) return -1;
+    if (!ptr) { kxlog(0, "gbm_bo_map failed"); return -1; }
+    kxlog(2, "gbm buf: fd=%d handle=%u fb=%u pitch=%u stride=%u", fd, b->handle, b->fb, b->pitch, stride);
     b->map = (uint8_t *)ptr;
     b->size = (uint64_t)stride * h;
+    if (stride == 0 || b->size > (uint64_t)w * h * 8) { kxlog(0, "bad gbm stride=%u size=%llu", stride, (unsigned long long)b->size); return -1; }
     memset(b->map, 0, b->size);
     return 0;
 }
@@ -183,7 +184,8 @@ int main(int argc, char **argv) {
     struct buf bufs[2];
     struct gbm_device *gbm = NULL;
     if (use_dma) {
-        int rfd = open("/dev/dri/renderD128", O_RDWR);
+        int rfd = open("/dev/dri/card1", O_RDWR);
+    if (rfd < 0) { kxlog(0, "card1 open failed, falling back to renderD128"); rfd = open("/dev/dri/renderD128", O_RDWR); }
         if (rfd < 0) { kxlog(0, "open renderD128 failed errno=%d", errno); return 1; }
         gbm = gbm_create_device(rfd);
         if (!gbm) { kxlog(0, "gbm_create_device failed"); return 1; }
@@ -191,6 +193,7 @@ int main(int argc, char **argv) {
     }
     for (int i = 0; i < 2; i++) {
         int rc = use_dma ? make_buf_gbm(gbm, li.drm_fd, w, h, &bufs[i]) : make_buf(li.drm_fd, w, h, &bufs[i]);
+        if (rc) { kxlog(0, "buffer %d creation failed (dma=%d)", i, use_dma); return 1; }
         if (rc) { kxlog(0, "buffer alloc failed (dma=%d)", use_dma); return 1; }
     }
 
