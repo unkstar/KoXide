@@ -129,6 +129,9 @@ koxide-agent status          # backend / fps / 当前 presenter / 租约
 | sway 报 ` Failed to get backend DRM FD ` | 残留的 Xorg/kx-xorg/kx-xvfb 占着 DRM 设备 | ` pkill -9 -f 'Xorg :1' `、` pkill -9 -f kx-xorg `、` pkill -9 -f kx-xvfb `，再重启 ` panel-display ` |
 | presenter ` wayland connect failed ` 且 /tmp/xdg 里有多个 wayland-1.lock | 旧的 sway 实例残留 | 停 panel-present 与 panel-display，` pkill -9 -f sway `，` rm -rf /tmp/xdg `，再按 display→present 顺序启动 |
 | panel-display 反复重启（日志 ` sway exited `） | 旧脚本用 ` pgrep -x sway ` 判活，匹配失败即退出 | 使用 ` wait \\$SWAY_PID ` 版本（0.9.1 起） |
+| X 容器里 Xvfb 每几秒退出（rc=0） | 遗留的 panel-kiosk.service / touch-inject.service 在重启循环并 pkill X | ` systemctl disable --now panel-kiosk touch-inject ` |
+| dma 模式报 open renderD128 errno=2 | X 容器没有 DRM 渲染节点 | 停机后 ` pct set <ct> -dev0 /dev/dri/renderD128,gid=<render组> `，再启动 |
+| 触控某天全部失效 | 宿主触摸桥脚本语法错误/未启动 | ` python3 -m py_compile /usr/local/sbin/panel-touch.py `；` systemctl status panel-touch ` |
 | 面板喇叭不定期爆响 | 主机 `snd_hda_intel power_save=1`，HDMI 编解码器反复挂起/唤醒 | `echo 0 > /sys/module/snd_hda_intel/parameters/power_save`，并写 `/etc/modprobe.d/snd-hda-intel-no-ps.conf` |
 | sway 起不来 / 无 dma-buf | i915 只接受 linear 扫描输出 | 保持 `WLR_EGL_NO_MODIFIERS=1` |
 | 垫片日志 `hide plane ... from Kodi` 后无租约 | Kodi 占用了副屏 CRTC | 确认 `secondary_panel` 配置与实际连接器一致 |
