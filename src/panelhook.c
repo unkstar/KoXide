@@ -25,6 +25,7 @@
 #include <math.h>
 #include <zlib.h>
 #include "control_proto.h"
+#include "koxide_conf.h"
 
 static drmModeResPtr (*real_getresources)(int);
 static drmModeConnectorPtr (*real_getconnector)(int, uint32_t);
@@ -47,6 +48,7 @@ static uint32_t g_fbids[2] = {0, 0};
 static unsigned char *g_maps[2] = {NULL, NULL};
 static volatile int g_front = 0;
 static int inited = 0;
+static struct koxide_conf g_conf;
 static int g_conn = -1;
 static uint32_t g_lease_seq = 1;
 static int g_server_started = 0;
@@ -73,10 +75,29 @@ static void init_once(void) {
     real_setmaster     = dlsym(RTLD_NEXT, "drmSetMaster");
     shim_log("init");
 }
+static void conn_name(drmModeConnectorPtr c, char *out, size_t cap) {
+    const char *t = "?";
+    switch (c->connector_type) {
+    case DRM_MODE_CONNECTOR_HDMIA: t = "HDMI-A"; break;
+    case DRM_MODE_CONNECTOR_HDMIB: t = "HDMI-B"; break;
+    case DRM_MODE_CONNECTOR_DisplayPort: t = "DP"; break;
+    case DRM_MODE_CONNECTOR_eDP: t = "eDP"; break;
+    default: break;
+    }
+    snprintf(out, cap, "%s-%u", t, c->connector_type_id);
+}
+
 static int is_our_panel(int fd, drmModeConnectorPtr c) {
     (void)fd;
     if (!c || c->connection != DRM_MODE_CONNECTED || c->count_modes == 0) return 0;
     if (c->connector_type != DRM_MODE_CONNECTOR_HDMIA) return 0;  /* 小屏在 HDMI，电视在 DP */
+    if (g_conf.secondary_panel[0]) {
+        char name[32];
+        conn_name(c, name, sizeof(name));
+        if (strcmp(name, g_conf.secondary_panel) != 0) return 0;
+        shim_log("panel matched config: %s (id %u)", name, c->connector_id);
+        return 1;
+    }
     shim_log("panel candidate: HDMI connector %u", c->connector_id);
     return 1;
 }
@@ -586,6 +607,12 @@ retake:
 }
 
 static void setup_panel(int fd) {
+    if (!g_conf.loaded) {
+        kx_conf_load(&g_conf, getenv("KOXIDE_CONF"));
+        shim_log("config: secondary=%s mode=%s osd=%dms fps=%d",
+                 g_conf.secondary_panel[0] ? g_conf.secondary_panel : "auto",
+                 g_conf.panel_mode, g_conf.osd_ms, g_conf.capture_fps);
+    }
     drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
     drmModeResPtr res = real_getresources(fd);
     if (!res) { shim_log("no res"); return; }
@@ -599,6 +626,14 @@ static void setup_panel(int fd) {
     drmModeConnectorPtr c = real_getconnector(fd, conn);
     if (!c || c->count_modes == 0) { shim_log("无模式"); if (c) real_freeconnector(c); return; }
     drmModeModeInfo mode = c->modes[0];
+    if (strcmp(g_conf.panel_mode, "auto") != 0) {
+        int w = 0, h = 0;
+        if (sscanf(g_conf.panel_mode, "%dx%d", &w, &h) == 2) {
+            for (int i = 0; i < c->count_modes; i++)
+                if (c->modes[i].hdisplay == (uint32_t)w && c->modes[i].vdisplay == (uint32_t)h) { mode = c->modes[i]; break; }
+            shim_log("panel_mode=%s -> %ux%u", g_conf.panel_mode, mode.hdisplay, mode.vdisplay);
+        }
+    }
     real_freeconnector(c);
     drmModePlaneResPtr pres = drmModeGetPlaneResources(fd);
     if (!pres) { shim_log("无 plane 资源"); return; }
