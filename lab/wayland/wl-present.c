@@ -286,7 +286,7 @@ int main(int argc, char **argv) {
             }
             break;
         }
-        int first = 1, revoked = 0;
+        int first = 1, revoked = 0, flip_pending = 0;
         unsigned long long stat_flips = 0, stat_errs = 0;
         unsigned long stat_t0 = now_ms_local();
         while (!revoked) {
@@ -333,12 +333,24 @@ int main(int argc, char **argv) {
                     osd_show(3000);
                 } else kxlog(0, "SetCrtc failed rc=%d errno=%d", krc, errno);
             } else {
-                krc = drmModePageFlip(drmfd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
-                if (krc == 0) {
-                    g_frame_seq++;
+                /* 双缓冲流水：先把上一帧的完成事件收掉，再提交这一帧；
+                   抓帧与上一帧的扫描输出重叠，避免每帧丢一个 vblank */
+                if (flip_pending) {
                     int w = wait_flip(drmfd, s, 200, &revoked);
                     if (w == -1) break;
                     if (w == -2) kxlog(1, "flip wait timeout frame=%llu", (unsigned long long)g_frame_seq);
+                    flip_pending = 0;
+                }
+                krc = drmModePageFlip(drmfd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
+                if (krc == 0) {
+                    g_frame_seq++;
+                    flip_pending = 1;
+                } else if (errno == EBUSY) {
+                    int rv = 0;
+                    wait_flip(drmfd, s, 100, &rv);
+                    if (rv) break;
+                    krc = drmModePageFlip(drmfd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
+                    if (krc == 0) { g_frame_seq++; flip_pending = 1; }
                 } else {
                     kxlog(0, "PageFlip failed rc=%d errno=%d frame=%llu", krc, errno, (unsigned long long)g_frame_seq);
                 }
