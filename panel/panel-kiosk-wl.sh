@@ -37,7 +37,7 @@ swaymsg output HEADLESS-1 mode "${W}x${H}" >/dev/null 2>&1 || true
 setsid /usr/local/bin/wl-inject > /var/log/wl-inject.log 2>&1 &
 sleep 1
 setsid chromium --ozone-platform=wayland --enable-features=UseOzonePlatform --kiosk --no-sandbox \
-  --disable-dev-shm-usage --disable-gpu --num-raster-threads=4 \
+  --disable-dev-shm-usage --num-raster-threads=4 \
   --no-first-run --no-default-browser-check --disable-infobars \
   --window-size="$DW,$DH" --force-device-scale-factor="$SCALE" \
   --user-data-dir="$PROFILE" --ignore-certificate-errors \
