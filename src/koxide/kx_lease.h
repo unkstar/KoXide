@@ -72,6 +72,25 @@ static int kx_lease_req(int s, struct kx_lease_info *li) {
     }
 }
 
+/* 待命：阻塞等待 RESUME。返回 1=收到 RESUME，-1=连接断开，0=超时/其它 */
+static int kx_wait_resume(int s, int timeout_ms) {
+    struct pollfd pf = { s, POLLIN, 0 };
+    if (poll(&pf, 1, timeout_ms) <= 0) return 0;
+    uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl); int fd = -1;
+    int n = kxp_recv(s, &t, &r, pl, &len, &fd);
+    if (n <= 0) { if (fd >= 0) close(fd); return -1; }
+    if (t == KXP_PING) { kxp_send(s, KXP_PONG, r, NULL, 0, -1); return 0; }
+    if (t == KXP_RESUME) { kx_bg = 0; return 1; }
+    if (t == KXP_PAUSE_REQ) {
+        kx_bg = 1;
+        struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = r; a.status = KXP_OK;
+        kxp_send(s, KXP_PAUSE_ACK, r, &a, sizeof(a), -1);
+        return 0;
+    }
+    if (fd >= 0) close(fd);
+    return 0;
+}
+
 /* 处理异步消息；返回 1 表示租约被撤销 */
 static int kx_poll(int s) {
     struct pollfd pf = { s, POLLIN, 0 };

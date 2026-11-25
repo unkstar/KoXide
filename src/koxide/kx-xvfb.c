@@ -160,8 +160,8 @@ int main(int argc, char **argv) {
         kxlog(3, "lease: requesting");
         int lr = kx_lease_req(s, &li);
         if (lr == 0) break;
-        kxlog(2, "lease failed errno=%d", errno);
-        sleep(1);
+        kxlog(2, "lease failed errno=%d (standby: 等 RESUME 再申请)", errno);
+        if (kx_wait_resume(s, 5000) < 0) { close(s); s = kx_connect(aname); if (s < 0) sleep(1); }
         if (kx_poll(s)) { /* 撤销：保持同一连接，继续申请，避免从注册表消失 */ }
     }
     kxlog(2, "lease crtc=%u %ux%u seq=%u", li.crtc_id, li.w, li.h, li.lease_seq);
