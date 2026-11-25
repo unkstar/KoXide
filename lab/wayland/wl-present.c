@@ -280,7 +280,7 @@ int main(int argc, char **argv) {
                         n++;
                         unsigned long el = now_ms_local() - t0;
                         if (el >= 5000) { kxlog(2, "solid flips=%llu errs=%llu in %lums (%.1f fps)", n, errs, el, n * 1000.0 / (double)el); n = 0; errs = 0; t0 = now_ms_local(); }
-                        usleep(frame_us);
+                        if (no_flip_event) usleep(frame_us);
                     }
                 }
             }
@@ -390,7 +390,7 @@ int main(int argc, char **argv) {
                 }
             }
             idx = (idx + 1) % POOL;
-            usleep(frame_us);
+            if (frame_us > 16666) usleep(frame_us);
         }
         for (int k = 0; k < POOL; k++) { if (drmfd >= 0) slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
         if (drmfd >= 0) close(drmfd);

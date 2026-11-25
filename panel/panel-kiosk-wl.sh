@@ -45,7 +45,7 @@ setsid chromium --ozone-platform=wayland --enable-features=UseOzonePlatform --ki
   "$URL" > /var/log/chromium.log 2>&1 &
 sleep 6
 echo "backend=WL starting presenter"
-/usr/local/bin/wl-present --seconds 86400 --fps 60 > /var/log/panel-present.log 2>&1
+/usr/local/bin/wl-present --seconds 86400 --fps 60 --log-level 2 > /var/log/panel-present.log 2>&1
 echo "presenter exited rc=$?" >&2
 pkill -9 -f chromium 2>/dev/null || true
 pkill -9 -f sway 2>/dev/null || true
