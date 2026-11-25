@@ -1,0 +1,208 @@
+/* kx-xvfb — xvfb+pipe 后端：Xvfb 画面经共享内存取帧，拷贝到 DMA 缓冲后翻页上屏 */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <errno.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/XShm.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#include "kx_lease.h"
+#include "koxide_text.h"
+
+static int g_log = 2;
+static void kxlog(int lvl, const char *fmt, ...) {
+    if (lvl > g_log) return;
+    va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+    fputc(10, stderr);
+}
+
+static unsigned long now_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+static void draw_osd(uint8_t *buf, uint32_t w, uint32_t h, uint32_t pitch, const char *text, int scale) {
+    int tw = kx_text_width(text, scale), th = 7 * scale;
+    int pad = scale * 3;
+    int box_w = tw + pad * 2, box_h = th + pad * 2;
+    int x0 = (int)w - box_w - 32, y0 = 32;
+    for (int y = 0; y < box_h; y++) {
+        int yy = y0 + y; if (yy < 0 || yy >= (int)h) continue;
+        uint8_t *row = buf + (size_t)yy * pitch;
+        for (int x = 0; x < box_w; x++) {
+            int xx = x0 + x; if (xx < 0 || xx >= (int)w) continue;
+            uint8_t *q = row + (size_t)xx * 4;
+            q[0] = (uint8_t)(q[0] * 0.15); q[1] = (uint8_t)(q[1] * 0.15); q[2] = (uint8_t)(q[2] * 0.15);
+        }
+    }
+    int cx = x0 + pad, cy = y0 + pad;
+    for (const char *p = text; *p; p++) {
+        int idx = kx_font_index(*p);
+        for (int row = 0; row < 7; row++) {
+            unsigned char bits = kx_font[idx][row];
+            for (int col = 0; col < 5; col++) {
+                if (!(bits & (0x10 >> col))) continue;
+                for (int sy = 0; sy < scale; sy++)
+                    for (int sx = 0; sx < scale; sx++) {
+                        int x = cx + col * scale + sx, y = cy + row * scale + sy;
+                        if (x < 0 || y < 0 || x >= (int)w || y >= (int)h) continue;
+                        uint8_t *q = buf + (size_t)y * pitch + (size_t)x * 4;
+                        q[0] = 255; q[1] = 255; q[2] = 255;
+                    }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+struct buf { uint32_t handle, fb, pitch; uint64_t size; uint8_t *map; };
+
+static int make_buf(int drmfd, uint32_t w, uint32_t h, struct buf *b) {
+    uint64_t size = 0;
+    if (drmModeCreateDumbBuffer(drmfd, w, h, 32, 0, &b->handle, &b->pitch, &size)) return -1;
+    if (drmModeAddFB(drmfd, w, h, 24, 32, b->pitch, b->handle, &b->fb)) return -1;
+    uint64_t off = 0;
+    if (drmModeMapDumbBuffer(drmfd, b->handle, &off)) return -1;
+    b->map = mmap(NULL, (size_t)b->pitch * h, PROT_READ | PROT_WRITE, MAP_SHARED, drmfd, (off_t)off);
+    if (b->map == MAP_FAILED) return -1;
+    b->size = size;
+    memset(b->map, 0, (size_t)b->pitch * h);
+    return 0;
+}
+
+static int wait_flip(int drmfd, int leasesock, int timeout_ms) {
+    drmEventContext ev; memset(&ev, 0, sizeof(ev)); ev.version = DRM_EVENT_CONTEXT_VERSION;
+    unsigned long t0 = now_ms();
+    for (;;) {
+        if (kx_poll(leasesock)) return -1;
+        struct pollfd pf = { drmfd, POLLIN, 0 };
+        int pr = poll(&pf, 1, 20);
+        if (pr > 0 && (pf.revents & POLLIN)) {
+            if (drmHandleEvent(drmfd, &ev) != 0) return -1;
+            return 0;
+        }
+        if (now_ms() - t0 > (unsigned long)timeout_ms) return -2;
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *disp = ":99";
+    int fps = 30;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--display") && i + 1 < argc) disp = argv[++i];
+        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) g_log = atoi(argv[++i]);
+    }
+
+    Display *dpy = XOpenDisplay(disp);
+    if (!dpy) { kxlog(0, "cannot open display %s", disp); return 1; }
+    int scr = DefaultScreen(dpy);
+    Window root = RootWindow(dpy, scr);
+    XWindowAttributes wa;
+    XGetWindowAttributes(dpy, root, &wa);
+    kxlog(2, "x11 root %dx%d", wa.width, wa.height);
+
+    int s = -1;
+    for (;;) {
+        s = kx_connect("xvfb-pipe");
+        if (s >= 0) break;
+        sleep(1);
+    }
+    struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
+    for (;;) {
+        if (kx_lease_req(s, &li) == 0) break;
+        sleep(1);
+        if (kx_poll(s)) { close(s); s = kx_connect("xvfb-pipe"); if (s < 0) sleep(1); }
+    }
+    kxlog(2, "lease crtc=%u %ux%u seq=%u", li.crtc_id, li.w, li.h, li.lease_seq);
+
+    uint32_t w = li.w, h = li.h;
+    XShmSegmentInfo shm;
+    XImage *img = XShmCreateImage(dpy, DefaultVisual(dpy, scr), (unsigned)DefaultDepth(dpy, scr), ZPixmap, NULL, &shm, w, h);
+    if (!img) { kxlog(0, "XShmCreateImage failed"); return 1; }
+    shm.shmid = shmget(IPC_PRIVATE, (size_t)img->bytes_per_line * img->height, IPC_CREAT | 0600);
+    if (shm.shmid < 0) { kxlog(0, "shmget failed"); return 1; }
+    img->data = (char *)shmat(shm.shmid, NULL, 0);
+    shm.shmaddr = img->data; shm.readOnly = False;
+    if (!XShmAttach(dpy, &shm)) { kxlog(0, "XShmAttach failed"); return 1; }
+
+    struct buf bufs[2];
+    for (int i = 0; i < 2; i++) if (make_buf(li.drm_fd, w, h, &bufs[i])) { kxlog(0, "dumb buf failed"); return 1; }
+
+    drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
+    {
+        drmModeResPtr res = drmModeGetResources(li.drm_fd);
+        if (res) {
+            for (int i = 0; i < res->count_connectors && !mode.hdisplay; i++) {
+                drmModeConnectorPtr c = drmModeGetConnector(li.drm_fd, res->connectors[i]);
+                if (!c) continue;
+                if (c->connector_id == li.conn_id && c->count_modes) {
+                    for (int k = 0; k < c->count_modes; k++)
+                        if (c->modes[k].hdisplay == w && c->modes[k].vdisplay == h) { mode = c->modes[k]; break; }
+                }
+                drmModeFreeConnector(c);
+            }
+            drmModeFreeResources(res);
+        }
+    }
+    if (!mode.hdisplay) { mode.hdisplay = (uint16_t)w; mode.vdisplay = (uint16_t)h; }
+
+    int cur = 0;
+    XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
+    for (int y = 0; y < (int)h; y++)
+        memcpy(bufs[cur].map + (size_t)y * bufs[cur].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
+    draw_osd(bufs[cur].map, w, h, bufs[cur].pitch, "INPUT: XVFB", 3);
+    if (drmModeSetCrtc(li.drm_fd, li.crtc_id, bufs[cur].fb, 0, 0, &li.conn_id, 1, &mode)) {
+        kxlog(0, "SetCrtc failed errno=%d", errno); return 1;
+    }
+    kxlog(2, "SetCrtc ok fb=%u", bufs[cur].fb);
+    {
+        struct kxp_first f; f.lease_seq = li.lease_seq; f.frame_seq = 1;
+        kxp_send(s, KXP_FIRST_FRAME, 3, &f, sizeof(f), -1);
+    }
+    unsigned long osd_until = now_ms() + 3000;
+    int osd_drawn = 1;
+
+    unsigned long long frames = 0;
+    unsigned long t0 = now_ms();
+    for (;;) {
+        if (kx_poll(s)) { kxlog(1, "lease revoked"); break; }
+        int next = 1 - cur;
+        memcpy(bufs[next].map, bufs[cur].map, (size_t)bufs[cur].pitch * h);
+        XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
+        for (int y = 0; y < (int)h; y++)
+            memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
+        if (!osd_drawn || now_ms() < osd_until) {
+            draw_osd(bufs[next].map, w, h, bufs[next].pitch, "INPUT: XVFB", 3);
+            osd_drawn = 0;
+        }
+        if (drmModePageFlip(li.drm_fd, li.crtc_id, bufs[next].fb, DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0) {
+            frames++;
+            int wr = wait_flip(li.drm_fd, s, 200);
+            if (wr == -1) { kxlog(1, "revoked during flip"); break; }
+            cur = next;
+        } else {
+            kxlog(0, "PageFlip failed errno=%d", errno);
+            wait_flip(li.drm_fd, s, 100);
+        }
+        unsigned long el = now_ms() - t0;
+        if (el >= 30000) {
+            kxlog(2, "stats flips=%llu in %lums (%.1f fps)", frames, el, frames * 1000.0 / (double)el);
+            frames = 0; t0 = now_ms();
+        }
+        if (fps > 0) usleep((useconds_t)(1000000 / fps));
+    }
+    close(s);
+    return 1;
+}

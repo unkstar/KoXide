@@ -1,0 +1,83 @@
+/* kx_lease.h — 客户端侧协议 v1（连接/握手/租约/心跳） */
+#ifndef KX_LEASE_H
+#define KX_LEASE_H
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include "control_proto.h"
+
+struct kx_lease_info {
+    int drm_fd;
+    uint32_t conn_id, crtc_id, plane_id, lease_seq;
+    uint16_t w, h, mode_count;
+    struct { uint16_t w, h, r; } modes[16];
+};
+
+static int kx_connect(const char *name) {
+    int s = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (s < 0) return -1;
+    struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;
+    strncpy(sa.sun_path, KXP_SOCK_PATH, sizeof(sa.sun_path) - 1);
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(s); return -1; }
+    struct kxp_hello hi; memset(&hi, 0, sizeof(hi));
+    hi.min_ver = KXP_VERSION; hi.max_ver = KXP_VERSION;
+    hi.caps = KXP_CAP_SESSION_PRESERVING;
+    kxp_setstr(&hi.name_len, hi.name, name, sizeof(hi.name));
+    if (kxp_send(s, KXP_HELLO, 1, &hi, sizeof(hi), -1)) { close(s); return -1; }
+    uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
+    if (kxp_recv(s, &t, &r, pl, &len, NULL) != 1 || t != KXP_HELLO_ACK) { close(s); return -1; }
+    return s;
+}
+
+/* 请求租约：成功返回 0 并填充 li；被占用返回 -1（errno=EAGAIN） */
+static int kx_lease_req(int s, struct kx_lease_info *li) {
+    struct kxp_lease_req lr; memset(&lr, 0, sizeof(lr));
+    if (kxp_send(s, KXP_LEASE_REQ, 2, &lr, sizeof(lr), -1)) return -1;
+    for (;;) {
+        struct pollfd pf = { s, POLLIN, 0 };
+        if (poll(&pf, 1, 3000) <= 0) return -1;
+        uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
+        int fd = -1;
+        int n = kxp_recv(s, &t, &r, pl, &len, &fd);
+        if (n <= 0) return -1;
+        if (t == KXP_PANEL_INFO) {
+            struct kxp_panel_info *pi = (void *)pl;
+            li->w = pi->w; li->h = pi->h; li->mode_count = pi->mode_count;
+            continue;
+        }
+        if (t == KXP_LEASE_GRANT) {
+            struct kxp_lease_grant *g = (void *)pl;
+            li->drm_fd = fd; li->conn_id = g->conn_id; li->crtc_id = g->crtc_id;
+            li->plane_id = g->plane_id; li->lease_seq = g->lease_seq;
+            return 0;
+        }
+        if (t == KXP_NACK) { errno = EAGAIN; if (fd >= 0) close(fd); return -1; }
+        if (t == KXP_LEASE_REVOKE) { errno = ENODEV; if (fd >= 0) close(fd); return -1; }
+        if (fd >= 0) close(fd);
+    }
+}
+
+/* 处理异步消息；返回 1 表示租约被撤销 */
+static int kx_poll(int s) {
+    struct pollfd pf = { s, POLLIN, 0 };
+    if (poll(&pf, 1, 0) <= 0) return 0;
+    uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
+    int n = kxp_recv(s, &t, &r, pl, &len, NULL);
+    if (n == 0) return 1;
+    if (n < 0) return 0;
+    if (t == KXP_PING) { kxp_send(s, KXP_PONG, r, NULL, 0, -1); return 0; }
+    if (t == KXP_LEASE_REVOKE) return 1;
+    if (t == KXP_PAUSE_REQ) {
+        struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = r; a.status = KXP_OK;
+        kxp_send(s, KXP_PAUSE_ACK, r, &a, sizeof(a), -1);
+        return 0;
+    }
+    return 0;
+}
+
+#endif

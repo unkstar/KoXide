@@ -572,6 +572,8 @@ static void handle_msg(int i, uint8_t type, uint32_t req, uint8_t *pl, uint32_t 
     }
     case KXP_LEASE_REQ:
         if (fd < 0) break;
+        shim_log("lease_req from %s (active=%d holder=%d preferred=%s)",
+                 g_agents[i].name, g_lease_active, g_holder, g_preferred[0] ? g_preferred : "-");
         if (!g_conn_id) {
             struct kxp_nack n; memset(&n, 0, sizeof(n)); n.req_id = req; n.error = KXP_NO_PANEL;
             kxp_send(fd, KXP_NACK, req, &n, sizeof(n), -1);
