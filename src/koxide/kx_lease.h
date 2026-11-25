@@ -29,9 +29,17 @@ static int kx_connect(const char *name) {
     hi.caps = KXP_CAP_SESSION_PRESERVING;
     kxp_setstr(&hi.name_len, hi.name, name, sizeof(hi.name));
     if (kxp_send(s, KXP_HELLO, 1, &hi, sizeof(hi), -1)) { close(s); return -1; }
-    uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
-    if (kxp_recv(s, &t, &r, pl, &len, NULL) != 1 || t != KXP_HELLO_ACK) { close(s); return -1; }
-    return s;
+    for (int i = 0; i < 200; i++) {
+        struct pollfd pf = { s, POLLIN, 0 };
+        if (poll(&pf, 1, 10) > 0 && (pf.revents & POLLIN)) {
+            uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
+            int n = kxp_recv(s, &t, &r, pl, &len, NULL);
+            if (n == 1 && t == KXP_HELLO_ACK) return s;
+            if (n <= 0 && i > 50) break;
+        }
+    }
+    close(s);
+    return -1;
 }
 
 /* 请求租约：成功返回 0 并填充 li；被占用返回 -1（errno=EAGAIN） */
