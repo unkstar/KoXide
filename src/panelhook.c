@@ -227,8 +227,20 @@ static void draw_standby(void) {
         unsigned char *buf = g_maps[1 - g_front];
         if (buf) {
             blit_pm5544(buf, (int)g_w, (int)g_h);
-            int scale = (int)g_h / 400; if (scale < 2) scale = 2;
-            draw_text(((int)g_w - 14 * 6 * scale) / 2, (int)g_h - 12 * scale, scale, "INPUT: STANDBY", 255, 255, 255);
+            /* 台标位：圆球上方的黑条中央 */
+            {
+                double sx = (double)g_w / g_pm_w, sy = (double)g_h / g_pm_h;
+                double sc = sx < sy ? sx : sy;
+                int dw = (int)(g_pm_w * sc), dh = (int)(g_pm_h * sc);
+                int ox = ((int)g_w - dw) / 2, oy = ((int)g_h - dh) / 2;
+                int bar_h = (int)(dh * 0.075);
+                int scale = bar_h / 7;
+                if (scale < 2) scale = 2;
+                int text_w = 7 * 6 * scale;
+                int tx = ox + dw / 2 - text_w / 2;
+                int ty = oy + (int)(dh * 0.128) - (7 * scale) / 2;
+                draw_text(tx, ty, scale, "STANDBY", 255, 255, 255);
+            }
             if (drmModePageFlip(g_master_fd, g_crtc_id, g_fbids[1 - g_front], 0, NULL) == 0)
                 g_front = 1 - g_front;
             return;
