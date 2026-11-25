@@ -48,6 +48,7 @@ static uint32_t g_fbids[2] = {0, 0};
 static unsigned char *g_maps[2] = {NULL, NULL};
 static volatile int g_front = 0;
 static int inited = 0;
+static int g_disabled = 0;
 static struct koxide_conf g_conf;
 static int g_conn = -1;
 static uint32_t g_lease_seq = 1;
@@ -67,6 +68,10 @@ static void shim_log(const char *fmt, ...) {
 }
 static void init_once(void) {
     if (real_getresources) return;
+    if (access("/run/koxide/disabled", F_OK) == 0) {
+        g_disabled = 1;
+        shim_log("shim disabled by /run/koxide/disabled");
+    }
     real_getresources  = dlsym(RTLD_NEXT, "drmModeGetResources");
     real_getconnector  = dlsym(RTLD_NEXT, "drmModeGetConnector");
     real_freeconnector = dlsym(RTLD_NEXT, "drmModeFreeConnector");
@@ -715,7 +720,7 @@ drmModePlaneResPtr drmModeGetPlaneResources(int fd) {
     static drmModePlaneResPtr (*real_pr)(int);
     if (!real_pr) real_pr = dlsym(RTLD_NEXT, "drmModeGetPlaneResources");
     drmModePlaneResPtr r = real_pr(fd);
-    if (!r || !g_plane) return r;
+    if (!r || g_disabled || !g_plane) return r;
     for (uint32_t i = 0; i < r->count_planes; i++) {
         if (r->planes[i] == g_plane) {
             shim_log("hide plane %u from Kodi", g_plane);
@@ -728,6 +733,7 @@ drmModePlaneResPtr drmModeGetPlaneResources(int fd) {
 
 drmModeResPtr drmModeGetResources(int fd) {
     init_once();
+    if (g_disabled) return real_getresources(fd);
     pthread_mutex_lock(&lock);
     if (!inited) { inited = 1; real_setmaster(fd); setup_panel(fd); }
     pthread_mutex_unlock(&lock);
