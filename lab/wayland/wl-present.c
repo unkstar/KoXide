@@ -151,7 +151,7 @@ static int kx_lease(int s, uint32_t *conn, uint32_t *crtc, drmModeModeInfo *mode
             kxlog(2, "PAUSE: 进入后台");
             continue;
         }
-        if (type == KXP_RESUME) { g_bg = 0; kxlog(2, "RESUME: 回前台"); break; }
+        if (type == KXP_RESUME) { g_bg = 0; kxlog(2, "RESUME: 回前台，立即申请"); kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1); continue; }
         if (type == KXP_PANEL_INFO) continue;
         if (type == KXP_NACK) { struct kxp_nack *nk = (void *)pl; fprintf(stderr, "lease nack err=%u\n", nk->error); return -1; }
         if (type == KXP_LEASE_GRANT && fd >= 0) {
@@ -449,9 +449,9 @@ int main(int argc, char **argv) {
             if (frame_us > 16666) usleep(frame_us);
         }
         for (int k = 0; k < POOL; k++) { if (drmfd >= 0) slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
-        if (drmfd >= 0) close(drmfd);
-        close(s);
-        sleep(1);
+        if (drmfd >= 0) { close(drmfd); drmfd = -1; }
+        /* 不关闭 s：控制连接与进程同生命周期，让出租约不等于下线 */
+        usleep(200000);
     }
     return 0;
 }
