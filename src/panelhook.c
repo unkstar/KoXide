@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <ctype.h>
+#include <math.h>
 #include "control_proto.h"
 
 static drmModeResPtr (*real_getresources)(int);
@@ -103,6 +104,125 @@ static void put_px(int x, int y, unsigned char r, unsigned char g, unsigned char
     unsigned char *p = g_fb + (size_t)y * g_pitch + (size_t)x * 4;
     p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
 }
+
+/* ---- 5x7 位图字体（仅 ASCII 大写/数字/少量符号） ---- */
+static const unsigned char g_font[][7] = {
+/* space */ {0,0,0,0,0,0,0},
+/* ! */ {0x04,0x04,0x04,0x04,0x00,0x04,0x00},
+/* 0-9 */
+{0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},{0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
+{0x0E,0x11,0x01,0x02,0x04,0x08,0x1F},{0x1F,0x02,0x04,0x02,0x01,0x11,0x0E},
+{0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},{0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},
+{0x06,0x08,0x10,0x1E,0x11,0x11,0x0E},{0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
+{0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},{0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C},
+/* : */ {0,0x04,0x00,0x00,0x00,0x04,0x00},
+/* A-Z */ {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},{0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},
+{0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},{0x1E,0x11,0x11,0x11,0x11,0x11,0x1E},
+{0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},{0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},
+{0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},{0x11,0x11,0x11,0x1F,0x11,0x11,0x11},
+{0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},{0x07,0x02,0x02,0x02,0x02,0x12,0x0C},
+{0x11,0x12,0x14,0x18,0x14,0x12,0x11},{0x10,0x10,0x10,0x10,0x10,0x10,0x1F},
+{0x11,0x1B,0x15,0x15,0x11,0x11,0x11},{0x11,0x19,0x15,0x13,0x11,0x11,0x11},
+{0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},{0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},
+{0x0E,0x11,0x11,0x11,0x15,0x12,0x0D},{0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},
+{0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},{0x1F,0x04,0x04,0x04,0x04,0x04,0x04},
+{0x11,0x11,0x11,0x11,0x11,0x11,0x0E},{0x11,0x11,0x11,0x11,0x11,0x0A,0x04},
+{0x11,0x11,0x11,0x15,0x15,0x15,0x0A},{0x11,0x11,0x0A,0x04,0x0A,0x11,0x11},
+{0x11,0x11,0x0A,0x04,0x04,0x04,0x04},{0x1F,0x01,0x02,0x04,0x08,0x10,0x1F},
+/* - */ {0,0,0,0x1F,0,0,0},
+};
+
+static int font_index(char c) {
+    if (c == ' ') return 0;
+    if (c == '!') return 1;
+    if (c >= '0' && c <= '9') return 2 + (c - '0');
+    if (c == ':') return 12;
+    if (c >= 'A' && c <= 'Z') return 13 + (c - 'A');
+    if (c == '-') return 39;
+    if (c >= 'a' && c <= 'z') return font_index((char)(c - 32));
+    return 0;
+}
+
+static void draw_text(int x0, int y0, int scale, const char *text, unsigned char r, unsigned char g, unsigned char b) {
+    unsigned char *fb = g_maps[1 - g_front];
+    if (!fb) return;
+    int cx = x0;
+    for (const char *p = text; *p; p++) {
+        int idx = font_index(*p);
+        for (int row = 0; row < 7; row++) {
+            unsigned char bits = g_font[idx][row];
+            for (int col = 0; col < 5; col++) {
+                if (!(bits & (0x10 >> col))) continue;
+                for (int sy = 0; sy < scale; sy++)
+                    for (int sx = 0; sx < scale; sx++) {
+                        int x = cx + col * scale + sx, y = y0 + row * scale + sy;
+                        if (x < 0 || y < 0 || x >= (int)g_w || y >= (int)g_h) continue;
+                        unsigned char *px = fb + (size_t)y * g_pitch + (size_t)x * 4;
+                        px[0] = b; px[1] = g; px[2] = r; px[3] = 255;
+                    }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+/* ---- PM5544 待机画面 ---- */
+static void draw_standby(void) {
+    int back = 1 - g_front;
+    unsigned char *fb = g_maps[back];
+    if (!fb) return;
+    int W = (int)g_w, H = (int)g_h;
+    int step = W / 32 > 8 ? W / 32 : 8;
+    for (int y = 0; y < H; y++) {
+        unsigned char *row = fb + (size_t)y * g_pitch;
+        int grid = (y % step == 0);
+        for (int x = 0; x < W; x++) {
+            unsigned char *px = row + (size_t)x * 4;
+            unsigned char v = (grid || (x % step == 0)) ? 210 : 128;
+            px[0] = v; px[1] = v; px[2] = v; px[3] = 255;
+        }
+    }
+    /* 彩条 */
+    static const unsigned char bars[6][3] = {{255,255,0},{0,255,255},{0,255,0},{255,0,255},{255,0,0},{0,0,255}};
+    int bw = W / 6, by0 = H / 3, bh = H / 6;
+    for (int i = 0; i < 6; i++)
+        for (int y = by0; y < by0 + bh && y < H; y++) {
+            unsigned char *row = fb + (size_t)y * g_pitch;
+            for (int x = i * bw; x < (i + 1) * bw && x < W; x++) {
+                unsigned char *px = row + (size_t)x * 4;
+                px[0] = bars[i][2]; px[1] = bars[i][1]; px[2] = bars[i][0]; px[3] = 255;
+            }
+        }
+    /* 灰阶 */
+    int gy = by0 + bh + H / 40, gh = H / 14;
+    for (int i = 0; i < 8; i++) {
+        unsigned char v = (unsigned char)(i * 255 / 7);
+        for (int y = gy; y < gy + gh && y < H; y++) {
+            unsigned char *row = fb + (size_t)y * g_pitch;
+            for (int x = i * W / 8; x < (i + 1) * W / 8 && x < W; x++) {
+                unsigned char *px = row + (size_t)x * 4;
+                px[0] = v; px[1] = v; px[2] = v; px[3] = 255;
+            }
+        }
+    }
+    /* 中央圆 */
+    int cx = W / 2, cy = H / 2, rad = (H * 44) / 100;
+    for (int a = 0; a < 720; a++) {
+        double t = a * 3.14159265 / 360.0;
+        int x = (int)(cx + rad * cos(t)), y = (int)(cy + rad * sin(t) * 0.75);
+        for (int d = -2; d <= 2; d++) {
+            int xx = x + d, yy = y;
+            if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+            unsigned char *px = fb + (size_t)yy * g_pitch + (size_t)xx * 4;
+            px[0] = 255; px[1] = 255; px[2] = 255; px[3] = 255;
+        }
+    }
+    int scale = H / 180 > 1 ? H / 180 : 2;
+    draw_text((W - 14 * 6 * scale) / 2, H - 12 * scale, scale, "INPUT: STANDBY", 255, 255, 255);
+    if (g_master_fd >= 0 && drmModePageFlip(g_master_fd, g_crtc_id, g_fbids[back], 0, NULL) == 0)
+        g_front = back;
+}
+
 static void draw_bars(void) {
     static const unsigned char bands[8][3] = {{255,0,0},{0,255,0},{0,0,255},{255,255,0},{0,255,255},{255,0,255},{255,255,255},{40,40,40}};
     int back = 1 - g_front;
@@ -147,38 +267,48 @@ static void *render_thread(void *arg) {
     (void)arg;
     size_t fsz = (size_t)g_w * g_h * 4;
     const char *pipe_path = "/opt/panel/frame.pipe";
+    int standby = 0;
     for (;;) {
         if (!render_on) break;
         int fd = open(pipe_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) { if (!g_lease_active) draw_bars(); usleep(300000); continue; }
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-        int eof = 0;
-        while (render_on) {
-            if (g_lease_active) { usleep(20000); continue; }
-            { static time_t last_chk; time_t now = time(NULL);
-              if (now - last_chk >= 2) { last_chk = now; check_panel_owner(); } }
-            int back = 1 - g_front;
-            unsigned char *dst = g_maps[back];
-            if (!dst) { eof = 1; break; }
-            size_t off = 0;
-            while (off < fsz) {
-                ssize_t n = read(fd, dst + off, fsz - off);
-                if (n == 0) { eof = 1; break; }
-                if (n < 0) { if (errno == EINTR) continue; eof = 1; break; }
-                off += (size_t)n;
-            }
-            if (eof) break;
-            if (drmModePageFlip(g_master_fd, g_crtc_id, g_fbids[back], 0, NULL) == 0)
-                g_front = back;
-            else
-                usleep(2000);
+        if (fd < 0) {
+            if (g_lease_active) standby = 0;
+            else if (!standby) { draw_standby(); standby = 1; }
+            hotplug_poll();
+            usleep(200000);
+            continue;
         }
-        close(fd);
-        if (!render_on) break;
-        draw_bars();
-        hotplug_poll();
-        usleep(300000);
+        struct pollfd pf = { fd, POLLIN, 0 };
+        int pr = poll(&pf, 1, 200);
+        if (pr == 0) {
+            if (g_lease_active) standby = 0;
+            else if (!standby) { draw_standby(); standby = 1; }
+            hotplug_poll();
+            continue;
+        }
+        if (pr < 0) { usleep(100000); continue; }
+        if (g_lease_active) {
+            char tmp[8192];
+            while (read(fd, tmp, sizeof(tmp)) > 0) { }
+            standby = 0;
+            continue;
+        }
+        int back = 1 - g_front;
+        unsigned char *dst = g_maps[back];
+        if (!dst) { usleep(100000); continue; }
+        size_t off = 0;
+        while (off < fsz) {
+            ssize_t n = read(fd, dst + off, fsz - off);
+            if (n > 0) { off += (size_t)n; continue; }
+            if (n == 0) break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) { usleep(2000); continue; }
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (off == fsz) {
+            if (drmModePageFlip(g_master_fd, g_crtc_id, g_fbids[back], 0, NULL) == 0) g_front = back;
+            standby = 0;
+        }
     }
     return NULL;
 }
