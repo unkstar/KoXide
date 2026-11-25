@@ -35,8 +35,8 @@
 - [x] 3.13 面板分辨率：`PANEL_INFO` 与 `panel.conf`（`panel_mode`/`hdmi_connector`），各后端按目标尺寸配置显示服务器。
 - [x] 3.14 Kodi 侧交付：`libkoxide-panel.so` + `panel.conf` + `koxide-ctl`。
 - [x] 3.15 客户端交付：`koxide-agent`（serve/doctor/status）+ `agent.conf` + systemd 单元。
-- [ ] 3.16 `koxide-install-client` 与 `koxide-lxc-setup`：幂等安装、LXC 绑定修改可回滚、自动 doctor。
-- [ ] 3.17 `docs/koxide-client-setup.md`：四种后端的分步指引与常见故障。
+- [x] 3.16 `koxide-install-client` 与 `koxide-lxc-setup`：幂等安装、LXC 绑定修改可回滚、自动 doctor。
+- [x] 3.17 `docs/koxide-client-setup.md`：四种后端的分步指引与常见故障。
 - [x] 3.18 `koxide-setup` 交互式配置：点亮编号确认主副屏、分辨率与帧率选择、写 `panel.conf`。
 - [ ] 3.19 交付与升级：tar.gz + install.sh、stop→replace→start、`--graceful` 归还租约。
 - [x] 3.20 日志与观测：`/var/log/koxide/*`、logrotate、`koxide-ctl status` 字段。

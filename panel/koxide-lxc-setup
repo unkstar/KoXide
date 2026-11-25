@@ -1,0 +1,60 @@
+#!/bin/bash
+# koxide-lxc-setup — 配置/校验 LXC：共享 /opt/panel、DRM 设备；幂等，可 --revert
+# 用法：koxide-lxc-setup [--kodi 200] [--display 212] [--dir /srv/koxide/panel] [--apply|--revert|--check]
+set -u
+KODI=${KOXIDE_KODI:-200}
+DISP=${KOXIDE_DISPLAY:-212}
+DIR=${KOXIDE_SHARE:-/srv/koxide/panel}
+MODE=check
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kodi) KODI=$2; shift 2;;
+    --display) DISP=$2; shift 2;;
+    --dir) DIR=$2; shift 2;;
+    --apply) MODE=apply; shift;;
+    --revert) MODE=revert; shift;;
+    --check) MODE=check; shift;;
+    -h|--help) echo "usage: $0 [--kodi N] [--display N] [--dir DIR] [--apply|--revert|--check]"; exit 0;;
+    *) echo "unknown arg: $1" >&2; exit 2;;
+  esac
+done
+
+command -v pct >/dev/null || { echo "must run on PVE host (pct not found)" >&2; exit 1; }
+
+has_mp() { pct config "$1" | grep -q "mp[0-9]*: $2,"; }
+
+case "$MODE" in
+  check)
+    rc=0
+    [ -d "$DIR" ] && echo "OK   shared dir $DIR" || { echo "MISS $DIR（运行 --apply 创建）"; rc=1; }
+    has_mp "$KODI" "$DIR" && echo "OK   LXC $KODI 已挂载 /opt/panel" || { echo "MISS LXC $KODI 未挂载 /opt/panel"; rc=1; }
+    has_mp "$DISP" "$DIR" && echo "OK   LXC $DISP 已挂载 /opt/panel" || { echo "MISS LXC $DISP 未挂载 /opt/panel"; rc=1; }
+    for c in "$KODI" "$DISP"; do
+      pct exec "$c" -- test -e /dev/dri/card1 2>/dev/null \
+        && echo "OK   LXC $c 有 /dev/dri/card1" || { echo "MISS LXC $c 看不到 /dev/dri/card1"; rc=1; }
+    done
+    [ $rc -eq 0 ] && echo "--- 全部就绪" || echo "--- 有缺失项"
+    exit $rc;;
+
+  apply)
+    mkdir -p "$DIR" && chmod 777 "$DIR" && echo "shared dir: $DIR"
+    for c in "$KODI" "$DISP"; do
+      if has_mp "$c" "$DIR"; then echo "LXC $c: 已配置，跳过"; continue; fi
+      echo "LXC $c: 需要停机添加 mp0 -> /opt/panel（已自动执行）"
+      was_running=$(pct status "$c" | grep -c running || true)
+      pct stop "$c" >/dev/null 2>&1 || true
+      pct set "$c" -mp0 "$DIR,mp=/opt/panel" || { echo "pct set $c 失败" >&2; exit 1; }
+      [ "$was_running" = "1" ] && pct start "$c"
+    done
+    echo "完成。请在各容器内确认：stat -c '%d %i' /opt/panel/lease.sock";;
+
+  revert)
+    for c in "$KODI" "$DISP"; do
+      idx=$(pct config "$c" | sed -n "s/^mp\([0-9]*\): $DIR,.*/\1/p" | head -1)
+      if [ -n "${idx:-}" ]; then
+        pct stop "$c" >/dev/null 2>&1 || true
+        pct set "$c" -delete "mp$idx" && echo "LXC $c: 已移除 mp$idx"
+        pct start "$c" >/dev/null 2>&1 || true
+      else echo "LXC $c: 没有指向 $DIR 的挂载"; fi
+    done;;
+esac

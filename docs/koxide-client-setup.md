@@ -1,0 +1,141 @@
+# KoXide 副屏客户端配置指南
+
+本文描述如何在 Kodi 主机（LXC 200）与显示客户端容器（LXC 212）上配置 KoXide 副屏，覆盖四种后端模式的搭建、切换与常见故障。
+
+## 1. 架构与目录
+
+```
+┌─────────────────────────────┐        ┌──────────────────────────────┐
+│ LXC 200（Kodi）              │        │ LXC 212（显示客户端）          │
+│                             │        │                              │
+│  kodi.bin                   │        │  sway / Xvfb / Xorg          │
+│   └ libpanelhook50.so       │        │   └ Chromium kiosk           │
+│      · 租约服务（v1 协议）    │        │                              │
+│      · 待机 PM5544          │        │  presenter                   │
+│      · 热插拔巡检            │        │   · wl-present               │
+│  koxide-ctl / koxide-check  │        │   · kx-xvfb / kx-xorg        │
+│                             │        │  koxide-agent（后端调度）      │
+└──────────────┬──────────────┘        └──────────────┬───────────────┘
+               │        /opt/panel（共享目录）          │
+               └────────── lease.sock / panel.conf ────┘
+```
+
+要点：**presenter 可以在任意容器**，它通过共享目录里的 `lease.sock` 取得租约 fd，再用该 fd 直接操作 CRTC。
+
+| 路径 | 说明 |
+|---|---|
+| `/opt/panel/panel.conf` | 唯一配置源（两个容器共享，`/etc/koxide/panel.conf` 是指向它的软链） |
+| `/opt/panel/lease.sock` | 垫片租约套接字（`0660`，SEQPACKET，传 fd） |
+| `/usr/local/lib/libpanelhook50.so` | 垫片（PRELOAD 进 Kodi） |
+| `/usr/local/bin/koxide-ctl` | `status` / `switch <agent>` / `revoke` |
+| `/usr/local/bin/koxide-setup` | 连接器枚举、点亮识别、交互式写配置 |
+| `/usr/local/bin/koxide-check` | Kodi 启动前主屏检查（F1/Esc） |
+| `/usr/local/bin/koxide-agent` | 按 `backend` 启停对应 presenter（`serve`/`status`/`doctor`） |
+| `/var/log/koxide/agent.log` | agent 日志 |
+
+## 2. 前置条件
+
+1. **共享目录**：宿主上建立 `/srv/koxide/panel`，两个容器都挂载到 `/opt/panel`：
+
+   ```bash
+   mkdir -p /srv/koxide/panel && chmod 777 /srv/koxide/panel
+   pct set 200 -mp0 /srv/koxide/panel,mp=/opt/panel
+   pct set 212 -mp0 /srv/koxide/panel,mp=/opt/panel
+   ```
+
+   > 容器必须**停机**才能改 `mp`。改完启动后，用 `stat -c "%d %i" /opt/panel/lease.sock` 在两个容器里确认设备号/inode 一致——不一致就说明挂载没生效，presenter 会报 `connect failed errno=11/111`。
+
+2. **DRM 设备**：显示客户端容器需要 `/dev/dri/card1`（用于租约对象）与 `/dev/dri/renderD128`（wayland/dma 模式渲染）。
+3. **触摸**：宿主上的 `panel-touch.service` 读面板触摸设备（如 `event16`），通过 TCP 9500 发给显示容器；`wl-inject`（wayland）或 `kx-xinject`（X 后端）在 9500 上接收。**两者不能同时占用 9500**。
+
+## 3. 配置项（`/opt/panel/panel.conf`）
+
+```ini
+secondary_panel = HDMI-A-1   # 副屏连接器名（空白=自动选第一个有模式的 HDMI）
+main_panel =                 # 主屏连接器名；填了之后 koxide-check 会校验它是否在位
+panel_mode = auto            # auto 或 WxH（如 2048x1536）
+osd_ms = 3000                # 切源角标显示时长
+capture_fps = 60             # 帧率上限
+backend = wayland            # wayland | xvfb+pipe | xvfb+dma | xorg+lease
+```
+
+改完配置后重启对应服务生效：`systemctl restart koxide-agent`（X 后端）或 `systemctl restart panel-present`（wayland）。
+
+## 4. 四种后端
+
+### 4.1 `wayland`（推荐，默认）
+
+- **组成**：`panel-display.service`（sway headless + wl-inject + Chromium）+ `panel-present.service`（`wl-present`）；
+- **路径**：sway 渲染 → `zwlr_export_dmabuf_v1` 导出 dma-buf → presenter `AddFB2` → `PageFlip`（零拷贝）；
+- **优势**：60fps 满帧、presenter 崩溃重启不丢会话、支持触控；
+- **环境变量**（`panel-display.sh` 内）：`WLR_BACKENDS=headless`、`WLR_RENDERER=gles2`、`WLR_EGL_NO_MODIFIERS=1`、`WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128`。
+
+### 4.2 `xvfb+pipe`
+
+- **组成**：`Xvfb :99` + Chromium + `kx-xvfb`；
+- **路径**：`XShmGetImage` 取根窗口 → 拷进 DRM dumb buffer → `PageFlip`；
+- **适用**：需要跑任意 X 应用、又不想让 X 直接吃租约；
+- **代价**：多一次整帧拷贝，实测约 10fps（`--fps 15` 配置下）。
+
+### 4.3 `xvfb+dma`
+
+- 同 `xvfb+pipe`，但扫描输出缓冲由 **GBM dma-buf**（renderD128、linear）分配并 `AddFB2WithModifiers` 导入；
+- 用于验证 dma-buf 路径，为后续 GPU 零拷贝合成铺路；画面与 `xvfb+pipe` 一致。
+
+### 4.4 `xorg+lease`
+
+- **组成**：`kx-xorg` 取得租约后 `exec Xorg :1 -masterfd <fd>`，Xorg 直接驱动租约 CRTC；
+- **路径**：完全零拷贝，延迟最低；
+- **限制**：**切走即丢会话**（Xorg 与客户端都要重建），且 spec 定位为“不需要触控”的场景（触控仍可用 XTest 注入，但不是原生路径）。
+
+## 5. 切换后端
+
+### 5.1 按配置切换（产品方式）
+
+```bash
+sed -i "s/^backend.*/backend = xorg+lease/" /opt/panel/panel.conf
+systemctl restart koxide-agent
+koxide-agent status          # backend / fps / 当前 presenter / 租约
+/usr/local/bin/koxide-ctl status | grep -E "lease|holder"
+```
+
+### 5.2 按 agent 名直接切换（调试方式）
+
+```bash
+/usr/local/bin/koxide-ctl switch wayland      # 或 xvfb-pipe / xorg-lease
+```
+
+垫片收到切换请求后：`PAUSE` 请求 → 等待 `PAUSE_ACK`（最多 3s）→ `drmModeRevokeLease` → 归还 CRTC 给自己 → 把租约授予目标 agent。已注册但没拿到租约的 agent 会持续重试（`NACK BUSY`），所以切换是“先撤销再授予”，不需要排队。
+
+## 6. 校验与自检
+
+```bash
+/usr/local/bin/koxide-agent doctor
+/usr/local/bin/koxide-ctl status
+/usr/local/bin/koxide-setup --list
+```
+
+`koxide-check` 在 Kodi 启动前运行：`main_panel` 缺失时在所有已连接屏上显示 `MAIN SCREEN NOT FOUND` / `F1 = RUN KOXIDE-SETUP` / `ESC = SKIP`；F1 进交互配置，Esc 或 30 秒超时写 `/run/koxide/disabled` 让垫片本次启动不接管。
+
+## 7. 常见故障
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| presenter `connect failed errno=11`（EAGAIN） | 套接字没共享（212 的 `/opt/panel` 是独立 tmpfs） | 按 §2.1 检查 `stat` 的设备号/inode |
+| presenter `connect failed errno=111`（ECONNREFUSED） | 套接字是残留文件，垫片没在跑 | 重启 Kodi；确认垫片日志有 `lease server v1 on ...` |
+| 客户端 `hello poll timeout` | 客户端没 `poll` 就直接 `recv`，而协议实现用 `MSG_DONTWAIT` | 客户端在 `recv` 前必须 `poll(POLLIN)` |
+| 切换后画面黑 | 目标 presenter 没启动 / X 客户端没起来 | `koxide-agent status`；X 后端下确认 `DISPLAY=:x chromium` 已启动 |
+| X 后端触摸无响应 | 触摸桥（9500）被 `wl-inject` 占用，或注入器指向了别的 display | 停 `wl-inject`，用 `kx-xinject :99 9500`（或 `:1`） |
+| 面板喇叭不定期爆响 | 主机 `snd_hda_intel power_save=1`，HDMI 编解码器反复挂起/唤醒 | `echo 0 > /sys/module/snd_hda_intel/parameters/power_save`，并写 `/etc/modprobe.d/snd-hda-intel-no-ps.conf` |
+| sway 起不来 / 无 dma-buf | i915 只接受 linear 扫描输出 | 保持 `WLR_EGL_NO_MODIFIERS=1` |
+| 垫片日志 `hide plane ... from Kodi` 后无租约 | Kodi 占用了副屏 CRTC | 确认 `secondary_panel` 配置与实际连接器一致 |
+
+## 8. 日志位置
+
+| 文件 | 内容 |
+|---|---|
+| `/var/log/kodi-panel-shim.log`（200） | 垫片：连接器匹配、租约、撤销、热插拔 |
+| `/var/log/panel-present.log`（212） | wayland presenter：租约、SetCrtc、帧率统计 |
+| `/var/log/koxide/agent.log`（212） | agent：后端选择与 presenter 起停 |
+| `/var/log/kx-inject.log` / `kx-xinject.log`（212） | 触摸注入 |
+| `/var/log/panel-present.log` / `sway.log` / `chromium.log`（212） | 显示服务器 |
