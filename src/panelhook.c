@@ -624,6 +624,13 @@ static void *lease_server(void *arg) {
             pf[np].fd = g_agents[i].fd; pf[np].events = POLLIN; pf[np].revents = 0;
             idx[np] = i; np++;
         }
+        static unsigned long last_hb = 0;
+        { struct timespec hb; clock_gettime(CLOCK_MONOTONIC, &hb);
+          unsigned long nowms = (unsigned long)(hb.tv_sec * 1000 + hb.tv_nsec / 1000000);
+          if (last_hb == 0) last_hb = nowms;
+          if (nowms - last_hb > 60000) { last_hb = nowms;
+            int used = 0; for (int q = 0; q < MAX_AGENTS; q++) if (g_agents[q].used) used++;
+            shim_log("loop alive: agents=%d holder=%d active=%d", used, g_holder, g_lease_active); } }
         int pr = poll(pf, (nfds_t)np, 200);
         if (pr < 0) { if (errno == EINTR) continue; usleep(100000); continue; }
         for (int k = 1; k < np; k++) {
