@@ -34,6 +34,7 @@ enum kxp_type {
     KXP_PANEL_INFO    = 0x40,
     KXP_OSD_SHOW      = 0x41,
     KXP_CTL_REVOKE    = 0x50,
+    KXP_CTL_STATUS    = 0x51,
 };
 
 enum kxp_err {
@@ -98,6 +99,17 @@ struct kxp_ack       { uint32_t req_id; uint16_t status; } __attribute__((packed
 struct kxp_nack      { uint32_t req_id; uint16_t error; uint8_t msg_len; char msg[63]; } __attribute__((packed));
 struct kxp_state     { uint32_t lease_seq; uint16_t state; uint16_t backend_id; uint32_t frame_seq; } __attribute__((packed));
 struct kxp_first     { uint16_t panel_id; uint32_t lease_seq; uint32_t frame_seq; } __attribute__((packed));
+struct kxp_status {
+    uint16_t panel_id;
+    uint16_t connected;
+    uint32_t conn_id, crtc_id;
+    uint32_t mode_w, mode_h;
+    uint32_t lease_active;
+    uint32_t client_pid;
+    uint32_t lease_seq;
+    uint32_t frame_seq;
+} __attribute__((packed));
+
 struct kxp_osd       { uint16_t panel_id; uint32_t duration_ms; uint8_t text_len; char text[63]; } __attribute__((packed));
 
 static inline int kxp_send(int fd, uint8_t type, uint32_t req_id,

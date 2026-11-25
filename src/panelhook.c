@@ -313,6 +313,21 @@ static void *lease_server(void *arg) {
             for (int t = 0; t < 100 && n < 0; t++) { n = kxp_recv(c, &type, &req, pl, &len, NULL); if (n < 0) usleep(10000); }
             if (n <= 0) { close(c); continue; }
             if (type == KXP_CTL_REVOKE) { shim_log("ctl revoke"); force_revoke("ctl"); close(c); continue; }
+            if (type == KXP_CTL_STATUS) {
+                shim_log("ctl status req");
+                struct kxp_status st; memset(&st, 0, sizeof(st));
+                st.panel_id = 0; st.connected = g_conn_id ? 1 : 0;
+                st.conn_id = g_conn_id; st.crtc_id = g_crtc_id;
+                st.mode_w = g_mode.hdisplay; st.mode_h = g_mode.vdisplay;
+                st.lease_active = (uint32_t)g_lease_active;
+                st.lease_seq = g_lease_seq - 1;
+                st.frame_seq = g_client_frame;
+                if (g_conn >= 0) { struct ucred cr; socklen_t cl3 = sizeof(cr);
+                    if (getsockopt(g_conn, SOL_SOCKET, SO_PEERCRED, &cr, &cl3) == 0) st.client_pid = (uint32_t)cr.pid; }
+                int sn = kxp_send(c, KXP_STATE, req, &st, sizeof(st), -1);
+                shim_log("ctl status reply n=%d size=%zu", sn, sizeof(st));
+                close(c); continue;
+            }
             if (type != KXP_HELLO) { close(c); continue; }
             if (g_conn >= 0) {
                 struct ucred cred; socklen_t cl2 = sizeof(cred); int alive = 0;

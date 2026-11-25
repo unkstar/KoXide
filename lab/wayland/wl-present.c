@@ -158,6 +158,9 @@ static drmModeModeInfo pick_mode(int fd, uint32_t conn, int w, int h) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    int fps = 30;
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--fps") && i + 1 < argc) { fps = atoi(argv[++i]); if (fps < 1) fps = 1; if (fps > 240) fps = 240; }
+    int frame_us = 1000000 / fps;
     for (int i = 0; i < POOL; i++) pool[i].fd = -1;
 
     struct wl_display *wl = wl_display_connect(NULL);
@@ -229,7 +232,7 @@ int main(int argc, char **argv) {
                 break;
             }
             idx = (idx + 1) % POOL;
-            usleep(33333);
+            usleep(frame_us);
         }
         for (int k = 0; k < POOL; k++) { if (drmfd >= 0) slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
         if (drmfd >= 0) close(drmfd);
