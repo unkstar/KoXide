@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
         if (s < 0) { sleep(1); continue; }
         uint32_t conn = 0, crtc = 0; drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
         int drmfd = kx_lease(s, &conn, &crtc, &mode);
-        if (drmfd < 0) { close(s); sleep(1); continue; }
+        if (drmfd < 0) { usleep(500000); continue; }  /* 保持连接，等待租约（NACK 后仍保持注册） */
 
 
         if (probe_solid) {

@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="script.koxide.switch" name="KoXide 副屏切换" version="0.9.0" provider-name="KoXide">
+<addon id="script.koxide.switch" name="KoXide 副屏切换" version="0.9.1" provider-name="KoXide">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>
   <extension point="xbmc.python.script" library="main.py">
     <provides>executable</provides>
   </extension>
+  <extension point="xbmc.service" library="service.py" start="startup"/>
   <extension point="xbmc.addon.metadata">
     <summary lang="zh_CN">切换副屏输入源</summary>
-    <description lang="zh_CN">列出当前已注册的副屏源，选择后切换租约。</description>
+    <description lang="zh_CN">列出当前已注册的副屏源，选择后切换租约；启动时按设置生成快捷键映射。</description>
     <platform>all</platform>
   </extension>
 </addon>

@@ -2,7 +2,7 @@
 <keymap>
   <global>
     <keyboard>
-      <key id="61506">RunScript(script.koxide.switch)</key>
+      <s mod="ctrl,alt">RunScript(script.koxide.switch)</s>
     </keyboard>
   </global>
 </keymap>

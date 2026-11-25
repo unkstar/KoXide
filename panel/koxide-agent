@@ -1,96 +1,116 @@
 #!/bin/bash
-# koxide-agent — 按 panel.conf 的 backend 启动对应后端的 presenter（serve/status/doctor）
+# koxide-agent — 按 panel.conf 的 backend 启动对应后端（serve/status/doctor）
+# 角色：/etc/koxide/role 决定本容器承担哪一类后端（wayland | x）
 set -u
 CONF=/etc/koxide/panel.conf
 LOG=/var/log/koxide/agent.log
+ROLE_FILE=/etc/koxide/role
 mkdir -p /var/log/koxide
 export XDG_RUNTIME_DIR=/tmp/xdg
 
-conf_get() {
-    [ -r "$CONF" ] || return 1
-    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" | head -1 | sed "s/[[:space:]]*$//"
-}
-
+conf_get() { [ -r "$CONF" ] || return 1; sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" | head -1 | sed "s/[[:space:]]*$//"; }
 backend() { b=$(conf_get backend); [ -n "$b" ] && echo "$b" || echo wayland; }
 fps()     { f=$(conf_get capture_fps); [ -n "$f" ] && echo "$f" || echo 60; }
+role()    { r=$(cat "$ROLE_FILE" 2>/dev/null); [ -n "$r" ] && echo "$r" || echo wayland; }
+log()     { echo "[$(date "+%F %T")] $*" | tee -a "$LOG" >&2; }
 
-log() { echo "[$(date "+%F %T")] $*" | tee -a "$LOG" >&2; }
+family_of() { case "$1" in wayland) echo wayland;; *) echo x;; esac; }
 
-stop_all() {
+stop_x() {
     pkill -9 -f kx-xvfb 2>/dev/null || true
     pkill -9 -f kx-xorg 2>/dev/null || true
     pkill -9 -f "Xorg :1" 2>/dev/null || true
+    pkill -9 -f kiosk-x 2>/dev/null || true
+    pkill -9 -f "chromium.*--kiosk" 2>/dev/null || true
+    pkill -9 -f kx-xinject 2>/dev/null || true
+}
+
+wait_socket() { for i in $(seq 1 40); do [ -S "/tmp/.X11-unix/X$1" ] && return 0; sleep 0.5; done; return 1; }
+
+start_x_common() {
+    DISP=$1
+    /usr/local/bin/kiosk-x.sh "$DISP" >> "$LOG" 2>&1 &
+    sleep 2
+    /usr/local/bin/kx-xinject "$DISP" 9500 >> "$LOG" 2>&1 &
+}
+
+serve_x() {
+    b=$1
+    case "$b" in
+      xorg+lease|xorg)
+        stop_x
+        log "xorg+lease: 启动 kx-xorg（等待租约后 exec Xorg :1）"
+        /usr/local/bin/kx-xorg --display :1 >> "$LOG" 2>&1 &
+        wait_socket 1 || { log "Xorg :1 未就绪"; sleep 3; return; }
+        start_x_common :1
+        ;;
+      xvfb+pipe|xfvb)
+        stop_x
+        log "xvfb+pipe: Xvfb :99 + kx-xvfb"
+        /usr/local/bin/xvfb-run.sh >> "$LOG" 2>&1 &
+        wait_socket 99 || { log "Xvfb :99 未就绪"; sleep 3; return; }
+        start_x_common :99
+        /usr/local/bin/kx-xvfb --display :99 --fps "$(fps)" --no-shm --log-level 2 >> "$LOG" 2>&1 &
+        ;;
+      xvfb+dma|dma)
+        stop_x
+        log "xvfb+dma: Xvfb :99 + kx-xvfb --dma"
+        /usr/local/bin/xvfb-run.sh >> "$LOG" 2>&1 &
+        wait_socket 99 || { log "Xvfb :99 未就绪"; sleep 3; return; }
+        start_x_common :99
+        /usr/local/bin/kx-xvfb --display :99 --fps "$(fps)" --dma --log-level 2 >> "$LOG" 2>&1 &
+        ;;
+      *) log "role=x 不支持 backend=$b"; sleep 10;;
+    esac
+    wait
+}
+
+serve_wayland() {
+    systemctl start panel-display >/dev/null 2>&1 || true
+    for i in $(seq 1 40); do [ -S /tmp/xdg/wayland-1 ] && break; sleep 0.5; done
+    [ -S /tmp/xdg/wayland-1 ] && systemctl start panel-present >/dev/null 2>&1 || true
+    log "wayland: 由 panel-display/panel-present 管理"
+    sleep 3600
 }
 
 cmd_serve() {
-    b=$(backend)
-    log "serving backend=$b fps=$(fps)"
     while true; do
-        case "$b" in
-            wayland)
-                stop_all
-                systemctl start panel-display >/dev/null 2>&1 || true
-                systemctl start panel-present >/dev/null 2>&1 || true
-                log "wayland: panel-display + panel-present 由 systemd 管理"
-                sleep 3600
-                ;;
-            xvfb+pipe|xvfb)
-                systemctl stop panel-present >/dev/null 2>&1 || true
-                stop_all
-                log "starting kx-xvfb (pipe) on :99"
-                /opt/lab/shim/kx-xvfb --display :99 --fps "$(fps)" --log-level 2 >> "$LOG" 2>&1
-                log "kx-xvfb exited rc=$?"
-                sleep 2
-                ;;
-            xvfb+dma|dma)
-                systemctl stop panel-present >/dev/null 2>&1 || true
-                stop_all
-                log "starting kx-xvfb --dma on :99"
-                /opt/lab/shim/kx-xvfb --display :99 --fps "$(fps)" --dma --log-level 2 >> "$LOG" 2>&1
-                log "kx-xvfb(dma) exited rc=$?"
-                sleep 2
-                ;;
-            xorg+lease|xorg)
-                systemctl stop panel-present >/dev/null 2>&1 || true
-                stop_all
-                log "starting xorg+lease on :1"
-                /opt/lab/shim/kx-xorg --display :1 >> "$LOG" 2>&1
-                log "kx-xorg exited rc=$?"
-                sleep 2
-                ;;
-            *)
-                log "unknown backend: $b"
-                sleep 10
-                ;;
+        b=$(backend); r=$(role)
+        if [ "$(family_of "$b")" != "$r" ]; then
+            log "backend=$b 不属于本容器（role=$r），待命"
+            sleep 10
+            continue
+        fi
+        log "serving backend=$b role=$r fps=$(fps)"
+        case "$r" in
+            wayland) serve_wayland;;
+            x) serve_x "$b"; sleep 3;;
         esac
     done
 }
 
 cmd_status() {
+    echo "role    : $(role)"
     echo "backend : $(backend)"
     echo "fps     : $(fps)"
-    echo -n "agent   : "; pgrep -af "kx-|wl-present" | head -1 || echo "(none)"
-    /usr/local/bin/koxide-ctl status 2>/dev/null | sed "s/^/  /"
+/usr/local/bin/koxide-ctl status 2>/dev/null | sed "s/^/  /"
 }
 
 cmd_doctor() {
     rc=0
     check() { if eval "$2" >/dev/null 2>&1; then echo "OK   $1"; else echo "FAIL $1"; rc=1; fi; }
-    check "panel.conf"            "test -r $CONF"
-    check "config backend"        "test -n \"$(backend)\""
-    check "lease socket"          "test -S /opt/panel/lease.sock"
-    check "koxide-ctl status"     "/usr/local/bin/koxide-ctl status"
-    b=$(backend)
-    case "$b" in
-        wayland)      check "sway socket"   "test -S /tmp/xdg/wayland-1" ; check "chromium" "pgrep -f chromium";;
-        xvfb*|xorg*)  check "X :99 or :1"   "test -e /tmp/.X11-unix/X99 -o -e /tmp/.X11-unix/X1" ; check "chromium" "pgrep -f chromium";;
+    check "panel.conf" "test -r $CONF"
+    check "lease socket" "test -S /opt/panel/lease.sock"
+    check "koxide-ctl" "/usr/local/bin/koxide-ctl status"
+    case "$(role)" in
+        wayland) check "sway socket" "test -S /tmp/xdg/wayland-1";;
+        x) check "X11 socket" "test -S /tmp/.X11-unix/X99 -o -S /tmp/.X11-unix/X1"; check "renderD128" "test -e /dev/dri/renderD128";;
     esac
-    check "drm card1"            "test -e /dev/dri/card1"
     return $rc
 }
 
 case "${1:-status}" in
-    serve)  cmd_serve ;;
+    serve) cmd_serve ;;
     status) cmd_status ;;
     doctor) cmd_doctor ;;
     *) echo "usage: koxide-agent serve|status|doctor"; exit 2 ;;
