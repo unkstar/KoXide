@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<keymap>
+  <global>
+    <keyboard>
+      <key id="61506">RunScript(script.koxide.switch)</key>
+    </keyboard>
+  </global>
+</keymap>
