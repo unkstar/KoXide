@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <time.h>
 #include <errno.h>
 #include <stdint.h>
@@ -19,6 +20,7 @@
 #include <xf86drmMode.h>
 #include "kx_lease.h"
 #include "koxide_text.h"
+#include <gbm.h>
 
 static int g_log = 2;
 static void kxlog(int lvl, const char *fmt, ...) {
@@ -66,7 +68,30 @@ static void draw_osd(uint8_t *buf, uint32_t w, uint32_t h, uint32_t pitch, const
     }
 }
 
-struct buf { uint32_t handle, fb, pitch; uint64_t size; uint8_t *map; };
+struct buf { uint32_t handle, fb, pitch; uint64_t size; uint8_t *map; struct gbm_bo *bo; };
+
+static int make_buf_gbm(struct gbm_device *gbm, int drmfd, uint32_t w, uint32_t h, struct buf *b) {
+    b->bo = gbm_bo_create(gbm, w, h, GBM_FORMAT_XRGB8888, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
+    if (!b->bo) return -1;
+    b->pitch = gbm_bo_get_stride(b->bo);
+    int fd = gbm_bo_get_fd(b->bo);
+    if (fd < 0) return -1;
+    if (drmPrimeFDToHandle(drmfd, fd, &b->handle)) { close(fd); return -1; }
+    uint32_t hs[4] = { b->handle, 0, 0, 0 }, ps[4] = { b->pitch, 0, 0, 0 }, os[4] = { 0, 0, 0, 0 };
+    uint64_t mod = gbm_bo_get_modifier(b->bo);
+    int rc;
+    if (mod == 0 || mod == 0xffffffffffffffffULL) rc = drmModeAddFB2(drmfd, w, h, GBM_FORMAT_XRGB8888, hs, ps, os, &b->fb, 0);
+    else { uint64_t mods[4] = { mod, 0, 0, 0 }; rc = drmModeAddFB2WithModifiers(drmfd, w, h, GBM_FORMAT_XRGB8888, hs, ps, os, mods, &b->fb, DRM_MODE_FB_MODIFIERS); }
+    close(fd);
+    if (rc) return -1;
+    void *map = NULL; uint32_t stride = 0;
+    void *ptr = gbm_bo_map(b->bo, 0, 0, w, h, GBM_BO_TRANSFER_WRITE, &stride, &map);
+    if (!ptr) return -1;
+    b->map = (uint8_t *)ptr;
+    b->size = (uint64_t)stride * h;
+    memset(b->map, 0, b->size);
+    return 0;
+}
 
 static int make_buf(int drmfd, uint32_t w, uint32_t h, struct buf *b) {
     uint64_t size = 0;
@@ -99,9 +124,11 @@ static int wait_flip(int drmfd, int leasesock, int timeout_ms) {
 int main(int argc, char **argv) {
     const char *disp = ":99";
     int fps = 30;
+    int use_dma = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--display") && i + 1 < argc) disp = argv[++i];
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dma")) use_dma = 1;
         else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) g_log = atoi(argv[++i]);
     }
 
@@ -144,7 +171,18 @@ int main(int argc, char **argv) {
     if (!XShmAttach(dpy, &shm)) { kxlog(0, "XShmAttach failed"); return 1; }
 
     struct buf bufs[2];
-    for (int i = 0; i < 2; i++) if (make_buf(li.drm_fd, w, h, &bufs[i])) { kxlog(0, "dumb buf failed"); return 1; }
+    struct gbm_device *gbm = NULL;
+    if (use_dma) {
+        int rfd = open("/dev/dri/renderD128", O_RDWR);
+        if (rfd < 0) { kxlog(0, "open renderD128 failed errno=%d", errno); return 1; }
+        gbm = gbm_create_device(rfd);
+        if (!gbm) { kxlog(0, "gbm_create_device failed"); return 1; }
+        kxlog(2, "dma mode: gbm on renderD128");
+    }
+    for (int i = 0; i < 2; i++) {
+        int rc = use_dma ? make_buf_gbm(gbm, li.drm_fd, w, h, &bufs[i]) : make_buf(li.drm_fd, w, h, &bufs[i]);
+        if (rc) { kxlog(0, "buffer alloc failed (dma=%d)", use_dma); return 1; }
+    }
 
     drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
     {
