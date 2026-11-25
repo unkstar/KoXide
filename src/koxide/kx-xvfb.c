@@ -115,13 +115,19 @@ int main(int argc, char **argv) {
 
     int s = -1;
     for (;;) {
+        kxlog(3, "connect: trying");
         s = kx_connect("xvfb-pipe");
         if (s >= 0) break;
+        kxlog(2, "connect failed errno=%d", errno);
         sleep(1);
     }
+    kxlog(2, "connected fd=%d", s);
     struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
     for (;;) {
-        if (kx_lease_req(s, &li) == 0) break;
+        kxlog(3, "lease: requesting");
+        int lr = kx_lease_req(s, &li);
+        if (lr == 0) break;
+        kxlog(2, "lease failed errno=%d", errno);
         sleep(1);
         if (kx_poll(s)) { close(s); s = kx_connect("xvfb-pipe"); if (s < 0) sleep(1); }
     }
