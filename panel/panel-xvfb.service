@@ -1,0 +1,13 @@
+[Unit]
+Description=Panel Xvfb display server (:99)
+After=network.target
+
+[Service]
+Type=simple
+PrivateTmp=no
+ExecStart=/usr/bin/Xvfb :99 -screen 0 2048x1536x24 -nolisten tcp
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

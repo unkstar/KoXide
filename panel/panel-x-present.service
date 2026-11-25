@@ -1,0 +1,14 @@
+[Unit]
+Description=Panel X presenter (xvfb+pipe)
+After=panel-xvfb.service
+Wants=panel-xvfb.service
+
+[Service]
+Type=simple
+PrivateTmp=no
+ExecStart=/usr/local/bin/kx-xvfb --display :99 --fps 20 --log-level 2
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

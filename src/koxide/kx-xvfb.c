@@ -125,10 +125,12 @@ int main(int argc, char **argv) {
     const char *disp = ":99";
     int fps = 30;
     int use_dma = 0;
+    int no_shm = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--display") && i + 1 < argc) disp = argv[++i];
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dma")) use_dma = 1;
+        else if (!strcmp(argv[i], "--no-shm")) no_shm = 1;
         else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) g_log = atoi(argv[++i]);
     }
 
@@ -161,14 +163,20 @@ int main(int argc, char **argv) {
     kxlog(2, "lease crtc=%u %ux%u seq=%u", li.crtc_id, li.w, li.h, li.lease_seq);
 
     uint32_t w = li.w, h = li.h;
+    XImage *img = NULL;
     XShmSegmentInfo shm;
-    XImage *img = XShmCreateImage(dpy, DefaultVisual(dpy, scr), (unsigned)DefaultDepth(dpy, scr), ZPixmap, NULL, &shm, w, h);
-    if (!img) { kxlog(0, "XShmCreateImage failed"); return 1; }
-    shm.shmid = shmget(IPC_PRIVATE, (size_t)img->bytes_per_line * img->height, IPC_CREAT | 0600);
-    if (shm.shmid < 0) { kxlog(0, "shmget failed"); return 1; }
-    img->data = (char *)shmat(shm.shmid, NULL, 0);
-    shm.shmaddr = img->data; shm.readOnly = False;
-    if (!XShmAttach(dpy, &shm)) { kxlog(0, "XShmAttach failed"); return 1; }
+    memset(&shm, 0, sizeof(shm));
+    if (!no_shm) {
+        XImage *img = NULL;
+    XShmSegmentInfo shm;
+        img = XShmCreateImage(dpy, DefaultVisual(dpy, scr), (unsigned)DefaultDepth(dpy, scr), ZPixmap, NULL, &shm, w, h);
+        if (!img) { kxlog(0, "XShmCreateImage failed"); return 1; }
+        shm.shmid = shmget(IPC_PRIVATE, (size_t)img->bytes_per_line * img->height, IPC_CREAT | 0600);
+        if (shm.shmid < 0) { kxlog(0, "shmget failed"); return 1; }
+        img->data = (char *)shmat(shm.shmid, NULL, 0);
+        shm.shmaddr = img->data; shm.readOnly = False;
+        if (!XShmAttach(dpy, &shm)) { kxlog(0, "XShmAttach failed"); return 1; }
+    }
 
     struct buf bufs[2];
     struct gbm_device *gbm = NULL;
@@ -203,7 +211,10 @@ int main(int argc, char **argv) {
     if (!mode.hdisplay) { mode.hdisplay = (uint16_t)w; mode.vdisplay = (uint16_t)h; }
 
     int cur = 0;
-    XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
+    if (no_shm) {
+        XImage *im0 = XGetImage(dpy, root, 0, 0, (unsigned)w, (unsigned)h, AllPlanes, ZPixmap);
+        if (im0) { for (int y = 0; y < (int)h; y++) memcpy(bufs[cur].map + (size_t)y * bufs[cur].pitch, im0->data + (size_t)y * im0->bytes_per_line, (size_t)w * 4); XDestroyImage(im0); }
+    } else XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
     for (int y = 0; y < (int)h; y++)
         memcpy(bufs[cur].map + (size_t)y * bufs[cur].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
     draw_osd(bufs[cur].map, w, h, bufs[cur].pitch, "INPUT: XVFB", 3);
@@ -224,7 +235,10 @@ int main(int argc, char **argv) {
         if (kx_poll(s)) { kxlog(1, "lease revoked"); break; }
         int next = 1 - cur;
         memcpy(bufs[next].map, bufs[cur].map, (size_t)bufs[cur].pitch * h);
-        XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
+        if (no_shm) {
+            XImage *im1 = XGetImage(dpy, root, 0, 0, (unsigned)w, (unsigned)h, AllPlanes, ZPixmap);
+            if (im1) { for (int y = 0; y < (int)h; y++) memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, im1->data + (size_t)y * im1->bytes_per_line, (size_t)w * 4); XDestroyImage(im1); }
+        } else XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
         for (int y = 0; y < (int)h; y++)
             memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
         if (now_ms() < osd_until) {

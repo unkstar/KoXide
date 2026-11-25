@@ -33,6 +33,7 @@ for f in "$HERE"/bin/*; do b=$(basename "$f"); [ -e "$PREFIX/bin/$b" ] && cp -a 
 echo "== 安装文件到 $PREFIX"
 mkdir -p "$PREFIX/bin" "$PREFIX/lib" /etc/systemd/system /etc/koxide /var/log/koxide
 install -m 0755 "$HERE"/bin/* "$PREFIX/bin/"
+for f in "$HERE"/bin/*; do b=$(basename "$f"); [ -s "$PREFIX/bin/$b" ] || { echo "错误：empty after install: $b" >&2; exit 1; }; done
 install -m 0644 "$HERE"/lib/libkoxide-panel.so "$PREFIX/lib/libpanelhook50.so"
 [ -d "$HERE/units" ] && install -m 0644 "$HERE"/units/*.service /etc/systemd/system/
 

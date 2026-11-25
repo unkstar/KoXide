@@ -22,9 +22,9 @@ mkdir -p "$STAGE"/{bin,lib,units,docs,etc}
 
 echo "== 收集二进制（来自 $FROM）"
 for f in wl-present kx-xvfb kx-xorg kx-xinject koxide-ctl koxide-setup koxide-check koxide-agent; do
-  if [ -e "$FROM/$f" ]; then install -m 0755 "$FROM/$f" "$STAGE/bin/$f"; else echo "  警告：缺少 $f"; fi
+  if [ -s "$FROM/$f" ]; then install -m 0755 "$FROM/$f" "$STAGE/bin/$f"; elif [ -e "$FROM/$f" ]; then echo "  错误：empty artifact $f" >&2; exit 1; else echo "  警告：缺少 $f"; fi
 done
-[ -e "$FROM/libkoxide-panel.so" ] && install -m 0644 "$FROM/libkoxide-panel.so" "$STAGE/lib/" || echo "  警告：缺少垫片"
+[ -s "$FROM/libkoxide-panel.so" ] && install -m 0644 "$FROM/libkoxide-panel.so" "$STAGE/lib/" || { echo "  错误：垫片缺失或为空" >&2; exit 1; }
 
 echo "== 收集脚本/单元/文档"
 for s in panel-display.sh panel-present.sh panel-xvfb-run.sh panel-xinject-run.sh koxide-selftest koxide-bench; do
