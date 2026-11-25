@@ -29,12 +29,21 @@ int main(int argc, char **argv) {
     sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_ANY); sa.sin_port = htons((uint16_t)port);
     if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0) { fprintf(stderr, "kx-xinject: bind %d: %s\n", port, strerror(errno)); return 1; }
     if (listen(srv, 2) < 0) { fprintf(stderr, "kx-xinject: listen: %s\n", strerror(errno)); return 1; }
-    fprintf(stderr, "kx-xinject: %d -> %s %dx%d (raw %dx%d)\n", port, disp, sw, sh, RAW_W, RAW_H);
+    const char *allow = getenv("KX_TOUCH_ALLOW");
+    if (!allow || !*allow) allow = "127.0.0.1,192.168.2.10";
+    fprintf(stderr, "kx-xinject: %d -> %s %dx%d (raw %dx%d), allow=%s\n", port, disp, sw, sh, RAW_W, RAW_H, allow);
 
     for (;;) {
-        int c = accept(srv, NULL, NULL);
+        struct sockaddr_in peer; socklen_t plen = sizeof(peer);
+        int c = accept(srv, (struct sockaddr *)&peer, &plen);
         if (c < 0) { if (errno == EINTR) continue; break; }
-        fprintf(stderr, "kx-xinject: touch client connected\n");
+        char ip[64]; inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+        if (!strstr(allow, ip)) {
+            fprintf(stderr, "kx-xinject: rejected peer %s\n", ip);
+            close(c);
+            continue;
+        }
+        fprintf(stderr, "kx-xinject: touch client connected from %s\n", ip);
         char buf[512]; size_t len = 0; int down = 0;
         for (;;) {
             ssize_t n = recv(c, buf + len, sizeof(buf) - len - 1, 0);

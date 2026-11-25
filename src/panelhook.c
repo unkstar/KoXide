@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <poll.h>
+#include <grp.h>
 #include <ctype.h>
 #include <math.h>
 #include <zlib.h>
@@ -68,6 +69,10 @@ static void shim_log(const char *fmt, ...) {
 }
 static void init_once(void) {
     if (real_getresources) return;
+    if (access("/etc/koxide/panel.conf", F_OK) != 0) {
+        g_disabled = 1;
+        shim_log("no config (/etc/koxide/panel.conf), not taking over");
+    }
     if (access("/run/koxide/disabled", F_OK) == 0) {
         g_disabled = 1;
         shim_log("shim disabled by /run/koxide/disabled");
@@ -611,6 +616,11 @@ static void *lease_server(void *arg) {
     strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
     if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0) { shim_log("lease bind fail errno=%d", errno); close(srv); return NULL; }
     chmod(path, 0660);
+    {
+        struct group *gr = getgrnam("koxide");
+        if (gr) { if (chown(path, 0, gr->gr_gid) == 0) shim_log("socket group: koxide"); }
+        else shim_log("group koxide missing, socket owned by root:root");
+    }
     if (listen(srv, 128) < 0) { shim_log("lease listen fail errno=%d", errno); close(srv); return NULL; }
     for (int i = 0; i < MAX_AGENTS; i++) { g_agents[i].fd = -1; g_agents[i].used = 0; }
     shim_log("lease server v1 on %s", path);
@@ -721,6 +731,25 @@ static void setup_panel(int fd) {
     if (!conn) { shim_log("panel 不在"); return; }
     drmModeConnectorPtr c = real_getconnector(fd, conn);
     if (!c || c->count_modes == 0) { shim_log("无模式"); if (c) real_freeconnector(c); return; }
+    /* 行为边界：只有一块可用显示时不提供租约服务 */
+    {
+        int displays = 0;
+        drmModeResPtr r2 = real_getresources(fd);
+        if (r2) {
+            for (int i = 0; i < r2->count_connectors; i++) {
+                drmModeConnectorPtr cc = real_getconnector(fd, r2->connectors[i]);
+                if (cc && cc->connection == DRM_MODE_CONNECTED && cc->count_modes > 0) displays++;
+                if (cc) real_freeconnector(cc);
+            }
+            drmModeFreeResources(r2);
+        }
+        if (displays < 2) {
+            shim_log("single display (%d), not offering lease service", displays);
+            g_conn_id = 0;
+            return;
+        }
+        shim_log("connected displays: %d", displays);
+    }
     drmModeModeInfo mode = c->modes[0];
     if (strcmp(g_conf.panel_mode, "auto") != 0) {
         int w = 0, h = 0;
