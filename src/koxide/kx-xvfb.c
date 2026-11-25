@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
     kxlog(2, "connected fd=%d", s);
     struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
     for (;;) {
+        if (kx_bg) { usleep(200000); kx_poll(s); continue; }
         kxlog(3, "lease: requesting");
         int lr = kx_lease_req(s, &li);
         if (lr == 0) break;

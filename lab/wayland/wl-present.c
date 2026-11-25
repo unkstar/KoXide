@@ -106,11 +106,15 @@ static int kx_hello(void) {
     return s;
 }
 
+static int g_bg = 0;
+
 static int kx_lease(int s, uint32_t *conn, uint32_t *crtc, drmModeModeInfo *mode) {
     struct kxp_lease_req rq; memset(&rq, 0, sizeof(rq));
     rq.panel_id = 0; rq.backend_id = 1;
-    if (kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1)) return -1;
+    if (!g_bg && kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1)) return -1;
     for (int i = 0; i < 40; i++) {
+        /* 安全重试：后台状态每 ~10 秒也尝试一次，避免租约空闲却无人申请 */
+        if (g_bg && (i % 5 == 4)) kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1);
         struct pollfd pf = { s, POLLIN, 0 };
         if (poll(&pf, 1, 2000) <= 0) return -1;
         uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl); int fd = -1;

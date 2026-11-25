@@ -11,6 +11,8 @@
 #include <sys/un.h>
 #include "control_proto.h"
 
+static int kx_bg = 0;  /* 后台标志：由 kx_poll 在 PAUSE/RESUME 时维护 */
+
 struct kx_lease_info {
     int drm_fd;
     uint32_t conn_id, crtc_id, plane_id, lease_seq;
@@ -80,7 +82,9 @@ static int kx_poll(int s) {
     if (n < 0) return 0;
     if (t == KXP_PING) { kxp_send(s, KXP_PONG, r, NULL, 0, -1); return 0; }
     if (t == KXP_LEASE_REVOKE) return 1;
+    if (t == KXP_RESUME) { kx_bg = 0; return 0; }
     if (t == KXP_PAUSE_REQ) {
+        kx_bg = 1;
         struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = r; a.status = KXP_OK;
         kxp_send(s, KXP_PAUSE_ACK, r, &a, sizeof(a), -1);
         return 0;

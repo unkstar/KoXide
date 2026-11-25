@@ -432,7 +432,9 @@ static void *render_thread(void *arg) {
 
 /* ---- DRM lease 服务：二进制协议 v1，多 agent 注册 + 切换 ---- */
 #define MAX_AGENTS 8
-struct agent { int fd; char name[32]; int used; };
+struct agent { int fd; char name[32]; int used; int reg; unsigned long last_ok; };
+static void agent_drop(int i);
+static void agent_drop_by_name(const char *name, int keep);
 static struct agent g_agents[MAX_AGENTS];
 static int g_holder = -1;
 static char g_preferred[32];
@@ -461,6 +463,29 @@ static void send_panel_info(int c, uint32_t req) {
     kxp_send(c, KXP_PANEL_INFO, req, buf, (uint32_t)(q - buf), -1);
 }
 
+static unsigned long now_ms_local_shim(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+static void agent_reap(void) {
+    static unsigned long last = 0;
+    unsigned long now = now_ms_local_shim();
+    if (last == 0) last = now;
+    if (now - last < 2000) return;
+    last = now;
+    for (int i = 0; i < MAX_AGENTS; i++) {
+        if (!g_agents[i].used) continue;
+        if (i == g_holder) continue;
+        if (now - g_agents[i].last_ok > 6000) {
+            shim_log("agent %s 无响应，清理", g_agents[i].name);
+            agent_drop(i);
+            continue;
+        }
+        kxp_send(g_agents[i].fd, KXP_PING, 0, NULL, 0, -1);
+    }
+}
+
 static void agent_drop(int i) {
     if (i < 0 || i >= MAX_AGENTS) return;
     if (g_agents[i].used) { close(g_agents[i].fd); g_agents[i].used = 0; g_agents[i].fd = -1; g_agents[i].name[0] = 0; }
@@ -475,7 +500,7 @@ static int agent_index(const char *name) {
 
 static void agent_drop_by_name(const char *name, int keep) {
     for (int i = 0; i < MAX_AGENTS; i++) {
-        if (!g_agents[i].used || i == keep) continue;
+        if (!g_agents[i].used || i == keep || i == g_holder) continue;  /* 不丢弃当前持有者 */
         if (strcmp(g_agents[i].name, name) != 0) continue;
         shim_log("dedupe agent %s (replacing old connection)", name);
         if (g_holder == i) { g_lease_active = 0; g_holder = -1; reclaim_crtc(); }
@@ -524,6 +549,14 @@ static void force_revoke(const char *why) {
     g_holder = -1;
 }
 
+static void broadcast_resume(void) {
+    for (int k = 0; k < MAX_AGENTS; k++) {
+        if (!g_agents[k].used) continue;
+        kxp_send(g_agents[k].fd, KXP_RESUME, 0, NULL, 0, -1);
+        shim_log("broadcast RESUME to %s", g_agents[k].name);
+    }
+}
+
 static void grant_to(int i, uint32_t req) {
     if (i < 0 || !g_agents[i].used || !g_conn_id || g_lease_active) return;
     send_panel_info(g_agents[i].fd, req);
@@ -545,6 +578,13 @@ static void grant_to(int i, uint32_t req) {
     g_lessee_id = cl.lessee_id; g_lease_active = 1; g_holder = i;
     g_preferred[0] = 0;
     shim_log("lease granted seq=%u to %s", g.lease_seq, g_agents[i].name);
+    /* broadcast background: 让其他源进入后台，等待 RESUME 再申请 */
+    for (int k = 0; k < MAX_AGENTS; k++) {
+        if (!g_agents[k].used || k == i) continue;
+        struct kxp_pause_req pr; memset(&pr, 0, sizeof(pr)); pr.timeout_ms = 0;
+        kxp_send(g_agents[k].fd, KXP_PAUSE_REQ, 0, &pr, sizeof(pr), -1);
+        shim_log("broadcast background to %s", g_agents[k].name);
+    }
 }
 
 static void send_status(int c, uint32_t req) {
@@ -651,6 +691,7 @@ static void *lease_server(void *arg) {
           if (nowms - last_hb > 60000) { last_hb = nowms;
             int used = 0; for (int q = 0; q < MAX_AGENTS; q++) if (g_agents[q].used) used++;
             shim_log("loop alive: agents=%d holder=%d active=%d", used, g_holder, g_lease_active); } }
+        agent_reap();
         int pr = poll(pf, (nfds_t)np, 200);
         if (pr < 0) { if (errno == EINTR) continue; usleep(100000); continue; }
         for (int k = 1; k < np; k++) {
@@ -658,7 +699,7 @@ static void *lease_server(void *arg) {
             int i = idx[k];
             uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
             int n = kxp_recv(g_agents[i].fd, &type, &req, pl, &len, NULL);
-            if (n == 0) { shim_log("agent %s gone", g_agents[i].name); if (g_holder == i) { g_lease_active = 0; reclaim_crtc(); } agent_drop(i); }
+            if (n == 0) { shim_log("agent %s gone", g_agents[i].name); if (g_holder == i) { g_lease_active = 0; reclaim_crtc(); if (!g_preferred[0]) broadcast_resume(); } agent_drop(i); }
             else if (n > 0) handle_msg(i, type, req, pl, len);
         }
         if (pf[0].revents & POLLIN) {
