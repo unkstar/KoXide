@@ -126,6 +126,9 @@ koxide-agent status          # backend / fps / 当前 presenter / 租约
 | 客户端 `hello poll timeout` | 客户端没 `poll` 就直接 `recv`，而协议实现用 `MSG_DONTWAIT` | 客户端在 `recv` 前必须 `poll(POLLIN)` |
 | 切换后画面黑 | 目标 presenter 没启动 / X 客户端没起来 | `koxide-agent status`；X 后端下确认 `DISPLAY=:x chromium` 已启动 |
 | X 后端触摸无响应 | 触摸桥（9500）被 `wl-inject` 占用，或注入器指向了别的 display | 停 `wl-inject`，用 `kx-xinject :99 9500`（或 `:1`） |
+| sway 报 ` Failed to get backend DRM FD ` | 残留的 Xorg/kx-xorg/kx-xvfb 占着 DRM 设备 | ` pkill -9 -f 'Xorg :1' `、` pkill -9 -f kx-xorg `、` pkill -9 -f kx-xvfb `，再重启 ` panel-display ` |
+| presenter ` wayland connect failed ` 且 /tmp/xdg 里有多个 wayland-1.lock | 旧的 sway 实例残留 | 停 panel-present 与 panel-display，` pkill -9 -f sway `，` rm -rf /tmp/xdg `，再按 display→present 顺序启动 |
+| panel-display 反复重启（日志 ` sway exited `） | 旧脚本用 ` pgrep -x sway ` 判活，匹配失败即退出 | 使用 ` wait \\$SWAY_PID ` 版本（0.9.1 起） |
 | 面板喇叭不定期爆响 | 主机 `snd_hda_intel power_save=1`，HDMI 编解码器反复挂起/唤醒 | `echo 0 > /sys/module/snd_hda_intel/parameters/power_save`，并写 `/etc/modprobe.d/snd-hda-intel-no-ps.conf` |
 | sway 起不来 / 无 dma-buf | i915 只接受 linear 扫描输出 | 保持 `WLR_EGL_NO_MODIFIERS=1` |
 | 垫片日志 `hide plane ... from Kodi` 后无租约 | Kodi 占用了副屏 CRTC | 确认 `secondary_panel` 配置与实际连接器一致 |
