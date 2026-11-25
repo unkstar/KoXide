@@ -191,3 +191,20 @@ koxide-agent status          # backend / fps / 当前 presenter / 租约
 
 - `panel-present` 快速重启时，垫片列表会短暂出现多条同名记录（去重会保护持有者，不影响功能）；
 - 重启顺序必须是 `panel-display` → 等 socket 可用 → `panel-present`，否则 presenter 连不上 stale sway socket。
+
+## 切换时延与去重（实测）
+
+- 目标客户端掉线瞬间发起的切换**不再被拒绝**：垫片把目标排队（`preferred` + 15 秒 deadline），目标重新注册时立即收到 `RESUME`；实测切回 wayland **1 秒内**完成（此前约 10 秒）。
+- 垫片按名字去重，同名旧连接在注册时被清理（跳过当前持有者）；`wl-present` 只保持一条连接，避免 NACK 后反复注册。
+
+## 常驻服务（211）
+
+| 单元 | 作用 |
+|---|---|
+| panel-xvfb | Xvfb :99 |
+| panel-kiosk-x | Chromium kiosk |
+| panel-x-present | kx-xvfb（agent 名 xvfb-pipe） |
+| panel-touch-x | 触摸注入 |
+| panel-xorg-present | kx-xorg（agent 名 xorg-lease） |
+
+三个 agent 同时在线时，Kodi 快捷键菜单会列出 wayland / xvfb-pipe / xorg-lease。

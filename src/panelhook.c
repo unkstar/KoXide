@@ -438,6 +438,7 @@ static void agent_drop_by_name(const char *name, int keep);
 static struct agent g_agents[MAX_AGENTS];
 static int g_holder = -1;
 static char g_preferred[32];
+static unsigned long g_pref_deadline;
 
 static void reclaim_crtc(void) {
     if (g_master_fd < 0 || !g_crtc_id) return;
@@ -629,8 +630,8 @@ static void handle_msg(int i, uint8_t type, uint32_t req, uint8_t *pl, uint32_t 
     }
     case KXP_LEASE_REQ:
         if (fd < 0) break;
-        if (g_preferred[0] && agent_index(g_preferred) < 0) {
-            shim_log("preferred 目标已不在（%s），清除 preferred", g_preferred);
+        if (g_preferred[0] && agent_index(g_preferred) < 0 && now_ms_local_shim() > g_pref_deadline) {
+            shim_log("preferred %s 超时未注册，清除", g_preferred);
             g_preferred[0] = 0;
         }
         if (!g_conn_id) {
@@ -742,13 +743,17 @@ static void *lease_server(void *arg) {
                 size_t l = sw->name_len < sizeof(want) - 1 ? sw->name_len : sizeof(want) - 1;
                 memcpy(want, sw->name, l); want[l] = 0;
                 if (agent_index(want) < 0) {
-                    shim_log("unknown agent, switch rejected: %s", want);
-                    struct kxp_ack na; memset(&na, 0, sizeof(na)); na.req_id = req; na.status = KXP_INTERNAL;
-                    kxp_send(c, KXP_ACK, req, &na, sizeof(na), -1);
+                    shim_log("target not registered yet, queueing switch: %s", want);
+                    memcpy(g_preferred, want, l); g_preferred[l] = 0;
+                    g_pref_deadline = now_ms_local_shim() + 15000;
+                    if (g_lease_active && g_holder >= 0) force_revoke("switch");
+                    struct kxp_ack qa; memset(&qa, 0, sizeof(qa)); qa.req_id = req; qa.status = KXP_OK;
+                    kxp_send(c, KXP_ACK, req, &qa, sizeof(qa), -1);
                     close(c);
                     continue;
                 }
                 memcpy(g_preferred, want, l); g_preferred[l] = 0;
+                g_pref_deadline = now_ms_local_shim() + 15000;
                 { int ti = agent_index(want);
                   if (ti >= 0) { kxp_send(g_agents[ti].fd, KXP_RESUME, 0, NULL, 0, -1);
                                  shim_log("send RESUME to %s", want); } }
