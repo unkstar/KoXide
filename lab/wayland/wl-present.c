@@ -20,6 +20,7 @@
 
 /* 日志级别：0=error 1=warn 2=info 3=debug */
 static int g_log_level = 2;
+static const char *g_agent_name = "koxide-agent-wayland";
 static unsigned long now_ms_local(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
@@ -95,7 +96,7 @@ static int kx_hello(void) {
     if (s < 0) return -1;
     struct kxp_hello hi; memset(&hi, 0, sizeof(hi));
     hi.min_ver = 1; hi.max_ver = 1; hi.caps = KXP_CAP_TOUCH;
-    kxp_setstr(&hi.name_len, hi.name, "koxide-agent-wayland", sizeof(hi.name));
+    kxp_setstr(&hi.name_len, hi.name, g_agent_name, sizeof(hi.name));
     if (kxp_send(s, KXP_HELLO, 1, &hi, sizeof(hi), -1)) { fprintf(stderr, "hello send fail errno=%d\n", errno); close(s); return -1; }
     uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
     struct pollfd pf = { s, POLLIN, 0 };
@@ -211,12 +212,14 @@ int main(int argc, char **argv) {
     int fps = 30;
     int probe_static = 0;
     int probe_solid = 0;
+
     int no_flip_event = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--fps") && i + 1 < argc) { fps = atoi(argv[++i]); if (fps < 1) fps = 1; if (fps > 240) fps = 240; }
         else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) { g_log_level = atoi(argv[++i]); if (g_log_level < 0) g_log_level = 0; if (g_log_level > 3) g_log_level = 3; }
         else if (!strcmp(argv[i], "--probe-static")) probe_static = 1;
         else if (!strcmp(argv[i], "--probe-solid")) probe_solid = 1;
+        else if (!strcmp(argv[i], "--name") && i + 1 < argc) g_agent_name = argv[++i];
         else if (!strcmp(argv[i], "--no-flip-event")) no_flip_event = 1;
     }
     int frame_us = 1000000 / fps;

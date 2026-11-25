@@ -425,40 +425,17 @@ static void *render_thread(void *arg) {
 
 
 
-/* ---- DRM lease 服务：二进制协议 v1 ---- */
+/* ---- DRM lease 服务：二进制协议 v1，多 agent 注册 + 切换 ---- */
+#define MAX_AGENTS 8
+struct agent { int fd; char name[32]; int used; };
+static struct agent g_agents[MAX_AGENTS];
+static int g_holder = -1;
+static char g_preferred[32];
+
 static void reclaim_crtc(void) {
     if (g_master_fd < 0 || !g_crtc_id) return;
     int rc = drmModeSetCrtc(g_master_fd, g_crtc_id, g_fbids[g_front], 0, 0, &g_conn_id, 1, &g_mode);
     shim_log("reclaim setcrtc rc=%d errno=%d", rc, errno);
-}
-
-static void force_revoke(const char *why) {
-    if (!g_lease_active) return;
-    if (g_conn >= 0) {
-        struct kxp_pause_req pr; memset(&pr, 0, sizeof(pr)); pr.timeout_ms = 3000;
-        kxp_send(g_conn, KXP_PAUSE_REQ, 0, &pr, sizeof(pr), -1);
-        struct timespec t0, now; clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (;;) {
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
-            if (ms > 3000) break;
-            uint8_t type; uint32_t req; uint8_t pl[256]; uint32_t len = sizeof(pl);
-            int n = kxp_recv(g_conn, &type, &req, pl, &len, NULL);
-            if (n == 0) break;
-            if (n < 0) { usleep(5000); continue; }
-            if (type == KXP_PAUSE_ACK) { struct kxp_pause_ack *a = (void *)pl; g_pause_frame = a->last_frame; break; }
-            if (type == KXP_PING) kxp_send(g_conn, KXP_PONG, req, NULL, 0, -1);
-        }
-    }
-    int rc = drmModeRevokeLease(g_master_fd, g_lessee_id);
-    shim_log("revoke lease id=%u rc=%d (%s)", g_lessee_id, rc, why);
-    g_lease_active = 0; g_lessee_id = 0;
-    reclaim_crtc();
-    if (g_conn >= 0) {
-        struct kxp_revoke rv; memset(&rv, 0, sizeof(rv)); rv.reason = 1;
-        kxp_send(g_conn, KXP_LEASE_REVOKE, 0, &rv, sizeof(rv), -1);
-        close(g_conn); g_conn = -1;
-    }
 }
 
 static void send_panel_info(int c, uint32_t req) {
@@ -479,7 +456,110 @@ static void send_panel_info(int c, uint32_t req) {
     kxp_send(c, KXP_PANEL_INFO, req, buf, (uint32_t)(q - buf), -1);
 }
 
-static void handle_msg(uint8_t type, uint32_t req, uint8_t *pl, uint32_t len) {
+static void agent_drop(int i) {
+    if (i < 0 || i >= MAX_AGENTS) return;
+    if (g_agents[i].used) { close(g_agents[i].fd); g_agents[i].used = 0; g_agents[i].fd = -1; g_agents[i].name[0] = 0; }
+    if (g_holder == i) g_holder = -1;
+}
+
+static int agent_index(const char *name) {
+    for (int i = 0; i < MAX_AGENTS; i++)
+        if (g_agents[i].used && !strcmp(g_agents[i].name, name)) return i;
+    return -1;
+}
+
+static int agent_add(int fd, const char *name) {
+    for (int i = 0; i < MAX_AGENTS; i++) {
+        if (!g_agents[i].used) {
+            g_agents[i].fd = fd; g_agents[i].used = 1;
+            snprintf(g_agents[i].name, sizeof(g_agents[i].name), "%s", name);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void force_revoke(const char *why) {
+    if (!g_lease_active) return;
+    int h = g_holder;
+    if (h >= 0 && g_agents[h].used) {
+        struct kxp_pause_req pr; memset(&pr, 0, sizeof(pr)); pr.timeout_ms = 3000;
+        kxp_send(g_agents[h].fd, KXP_PAUSE_REQ, 0, &pr, sizeof(pr), -1);
+        struct timespec t0, now; clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (;;) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+            if (ms > 3000) break;
+            uint8_t type; uint32_t req; uint8_t pl[256]; uint32_t len = sizeof(pl);
+            int n = kxp_recv(g_agents[h].fd, &type, &req, pl, &len, NULL);
+            if (n == 0) break;
+            if (n < 0) { usleep(5000); continue; }
+            if (type == KXP_PAUSE_ACK) break;
+            if (type == KXP_PING) kxp_send(g_agents[h].fd, KXP_PONG, req, NULL, 0, -1);
+        }
+    }
+    int rc = drmModeRevokeLease(g_master_fd, g_lessee_id);
+    shim_log("revoke lease id=%u rc=%d (%s)", g_lessee_id, rc, why);
+    g_lease_active = 0; g_lessee_id = 0;
+    reclaim_crtc();
+    if (h >= 0 && g_agents[h].used) {
+        struct kxp_revoke rv; memset(&rv, 0, sizeof(rv)); rv.reason = 1;
+        kxp_send(g_agents[h].fd, KXP_LEASE_REVOKE, 0, &rv, sizeof(rv), -1);
+    }
+    g_holder = -1;
+}
+
+static void grant_to(int i, uint32_t req) {
+    if (i < 0 || !g_agents[i].used || !g_conn_id || g_lease_active) return;
+    send_panel_info(g_agents[i].fd, req);
+    uint32_t objs[3] = { g_crtc_id, g_conn_id, g_plane };
+    struct drm_mode_create_lease cl; memset(&cl, 0, sizeof(cl));
+    cl.object_ids = (uint64_t)(uintptr_t)objs; cl.object_count = 3; cl.flags = 0;
+    int rc = ioctl(g_master_fd, DRM_IOCTL_MODE_CREATE_LEASE, &cl);
+    shim_log("create_lease rc=%d errno=%d lessee=%u", rc, errno, cl.lessee_id);
+    if (rc < 0) {
+        struct kxp_nack n; memset(&n, 0, sizeof(n)); n.req_id = req; n.error = KXP_INTERNAL;
+        kxp_send(g_agents[i].fd, KXP_NACK, req, &n, sizeof(n), -1);
+        return;
+    }
+    struct kxp_lease_grant g; memset(&g, 0, sizeof(g));
+    g.conn_id = g_conn_id; g.crtc_id = g_crtc_id; g.plane_id = g_plane;
+    g.lease_seq = g_lease_seq++; g.mode_index = 0;
+    kxp_send(g_agents[i].fd, KXP_LEASE_GRANT, req, &g, sizeof(g), (int)cl.fd);
+    close((int)cl.fd);
+    g_lessee_id = cl.lessee_id; g_lease_active = 1; g_holder = i;
+    g_preferred[0] = 0;
+    shim_log("lease granted seq=%u to %s", g.lease_seq, g_agents[i].name);
+}
+
+static void send_status(int c, uint32_t req) {
+    uint8_t buf[KXP_MAX_PAYLOAD]; memset(buf, 0, sizeof(buf));
+    struct kxp_status2 *st = (struct kxp_status2 *)buf;
+    st->panel_id = 0; st->connected = g_conn_id ? 1 : 0;
+    st->conn_id = g_conn_id; st->crtc_id = g_crtc_id;
+    st->mode_w = g_mode.hdisplay; st->mode_h = g_mode.vdisplay;
+    st->lease_active = (uint32_t)g_lease_active;
+    st->lease_seq = g_lease_seq - 1;
+    st->frame_seq = g_client_frame;
+    if (g_holder >= 0 && g_agents[g_holder].used) {
+        st->holder_len = (uint8_t)strlen(g_agents[g_holder].name);
+        memcpy(st->holder, g_agents[g_holder].name, st->holder_len);
+        struct ucred cr; socklen_t cl = sizeof(cr);
+        if (getsockopt(g_agents[g_holder].fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0) st->client_pid = (uint32_t)cr.pid;
+    }
+    uint16_t n = 0;
+    for (int i = 0; i < MAX_AGENTS && n < 8; i++) {
+        if (!g_agents[i].used) continue;
+        st->agent_len[n] = (uint8_t)strlen(g_agents[i].name);
+        memcpy(st->agents[n], g_agents[i].name, st->agent_len[n]);
+        n++;
+    }
+    st->agent_count = n;
+    kxp_send(c, KXP_STATE, req, st, sizeof(*st), -1);
+}
+
+static void handle_msg(int i, uint8_t type, uint32_t req, uint8_t *pl, uint32_t len) {
+    int fd = (i >= 0 && i < MAX_AGENTS && g_agents[i].used) ? g_agents[i].fd : -1;
     switch (type) {
     case KXP_HELLO: {
         struct kxp_hello_ack a; memset(&a, 0, sizeof(a));
@@ -487,35 +567,37 @@ static void handle_msg(uint8_t type, uint32_t req, uint8_t *pl, uint32_t len) {
         a.caps = KXP_CAP_SESSION_PRESERVING | KXP_CAP_TOUCH | KXP_CAP_HOT_SWITCH;
         kxp_setstr(&a.backend_len, a.backend, "koxide-shim", sizeof(a.backend));
         a.session_preserving = 1;
-        kxp_send(g_conn, KXP_HELLO_ACK, req, &a, sizeof(a), -1);
-        shim_log("hello from client");
+        if (fd >= 0) kxp_send(fd, KXP_HELLO_ACK, req, &a, sizeof(a), -1);
         break;
     }
-    case KXP_LEASE_REQ: {
-        if (!g_conn_id) { struct kxp_nack n; memset(&n,0,sizeof(n)); n.req_id=req; n.error=KXP_NO_PANEL; kxp_send(g_conn,KXP_NACK,req,&n,sizeof(n),-1); break; }
-        if (g_lease_active) { struct kxp_nack n; memset(&n,0,sizeof(n)); n.req_id=req; n.error=KXP_BUSY; kxp_send(g_conn,KXP_NACK,req,&n,sizeof(n),-1); break; }
-        send_panel_info(g_conn, req);
-        uint32_t objs[3] = { g_crtc_id, g_conn_id, g_plane };
-        struct drm_mode_create_lease cl; memset(&cl, 0, sizeof(cl));
-        cl.object_ids = (uint64_t)(uintptr_t)objs; cl.object_count = 3; cl.flags = 0;
-        int rc = ioctl(g_master_fd, DRM_IOCTL_MODE_CREATE_LEASE, &cl);
-        shim_log("create_lease rc=%d errno=%d lessee=%u", rc, errno, cl.lessee_id);
-        if (rc < 0) { struct kxp_nack n; memset(&n,0,sizeof(n)); n.req_id=req; n.error=KXP_INTERNAL; kxp_send(g_conn,KXP_NACK,req,&n,sizeof(n),-1); break; }
-        struct kxp_lease_grant g; memset(&g, 0, sizeof(g));
-        g.conn_id = g_conn_id; g.crtc_id = g_crtc_id; g.plane_id = g_plane;
-        g.lease_seq = g_lease_seq++; g.mode_index = 0;
-        kxp_send(g_conn, KXP_LEASE_GRANT, req, &g, sizeof(g), (int)cl.fd);
-        close((int)cl.fd);
-        g_lessee_id = cl.lessee_id; g_lease_active = 1;
-        shim_log("lease granted seq=%u", g.lease_seq);
+    case KXP_LEASE_REQ:
+        if (fd < 0) break;
+        if (!g_conn_id) {
+            struct kxp_nack n; memset(&n, 0, sizeof(n)); n.req_id = req; n.error = KXP_NO_PANEL;
+            kxp_send(fd, KXP_NACK, req, &n, sizeof(n), -1);
+            break;
+        }
+        if (g_lease_active) {
+            if (g_preferred[0] && !strcmp(g_preferred, g_agents[i].name)) {
+                shim_log("switch: revoking holder for %s", g_agents[i].name);
+                force_revoke("switch");
+            } else {
+                struct kxp_nack n; memset(&n, 0, sizeof(n)); n.req_id = req; n.error = KXP_BUSY;
+                kxp_send(fd, KXP_NACK, req, &n, sizeof(n), -1);
+                break;
+            }
+        } else if (g_preferred[0] && strcmp(g_preferred, g_agents[i].name) != 0) {
+            struct kxp_nack n; memset(&n, 0, sizeof(n)); n.req_id = req; n.error = KXP_BUSY;
+            kxp_send(fd, KXP_NACK, req, &n, sizeof(n), -1);
+            break;
+        }
+        grant_to(i, req);
         break;
-    }
     case KXP_FIRST_FRAME: { struct kxp_first *f = (void *)pl; g_client_frame = f->frame_seq; shim_log("first frame seq=%u", f->frame_seq); break; }
-    case KXP_PAUSE_ACK: { struct kxp_pause_ack *a = (void *)pl; g_pause_frame = a->last_frame; break; }
+    case KXP_PAUSE_ACK: break;
     case KXP_LEASE_RELEASE: shim_log("client released lease"); force_revoke("release"); break;
-    case KXP_PING: kxp_send(g_conn, KXP_PONG, req, NULL, 0, -1); break;
-    case KXP_CTL_REVOKE: force_revoke("ctl"); break;
-    default: { struct kxp_nack n; memset(&n,0,sizeof(n)); n.req_id=req; n.error=KXP_UNKNOWN_TYPE; kxp_send(g_conn,KXP_NACK,req,&n,sizeof(n),-1); }
+    case KXP_PING: if (fd >= 0) kxp_send(fd, KXP_PONG, req, NULL, 0, -1); break;
+    default: if (fd >= 0) { struct kxp_nack n; memset(&n, 0, sizeof(n)); n.req_id = req; n.error = KXP_UNKNOWN_TYPE; kxp_send(fd, KXP_NACK, req, &n, sizeof(n), -1); }
     }
 }
 
@@ -529,19 +611,28 @@ static void *lease_server(void *arg) {
     strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
     if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) < 0) { shim_log("lease bind fail errno=%d", errno); close(srv); return NULL; }
     chmod(path, 0660);
-    if (listen(srv, 4) < 0) { shim_log("lease listen fail errno=%d", errno); close(srv); return NULL; }
+    if (listen(srv, 8) < 0) { shim_log("lease listen fail errno=%d", errno); close(srv); return NULL; }
+    for (int i = 0; i < MAX_AGENTS; i++) { g_agents[i].fd = -1; g_agents[i].used = 0; }
     shim_log("lease server v1 on %s", path);
     for (;;) {
-        struct pollfd pf[2];
+        struct pollfd pf[MAX_AGENTS + 1];
+        int idx[MAX_AGENTS + 1];
         pf[0].fd = srv; pf[0].events = POLLIN; pf[0].revents = 0;
-        pf[1].fd = g_conn; pf[1].events = POLLIN; pf[1].revents = 0;
-        int pr = poll(pf, g_conn >= 0 ? 2 : 1, 200);
+        int np = 1;
+        for (int i = 0; i < MAX_AGENTS; i++) {
+            if (!g_agents[i].used) continue;
+            pf[np].fd = g_agents[i].fd; pf[np].events = POLLIN; pf[np].revents = 0;
+            idx[np] = i; np++;
+        }
+        int pr = poll(pf, (nfds_t)np, 200);
         if (pr < 0) { if (errno == EINTR) continue; usleep(100000); continue; }
-        if (g_conn >= 0 && (pf[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+        for (int k = 1; k < np; k++) {
+            if (!(pf[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            int i = idx[k];
             uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
-            int n = kxp_recv(g_conn, &type, &req, pl, &len, NULL);
-            if (n == 0) { shim_log("client gone"); g_lease_active = 0; reclaim_crtc(); close(g_conn); g_conn = -1; }
-            else if (n > 0) handle_msg(type, req, pl, len);
+            int n = kxp_recv(g_agents[i].fd, &type, &req, pl, &len, NULL);
+            if (n == 0) { shim_log("agent %s gone", g_agents[i].name); if (g_holder == i) { g_lease_active = 0; reclaim_crtc(); } agent_drop(i); }
+            else if (n > 0) handle_msg(i, type, req, pl, len);
         }
         if (pf[0].revents & POLLIN) {
             int c = accept(srv, NULL, NULL);
@@ -552,42 +643,34 @@ static void *lease_server(void *arg) {
             int n = -1;
             for (int t = 0; t < 100 && n < 0; t++) { n = kxp_recv(c, &type, &req, pl, &len, NULL); if (n < 0) usleep(10000); }
             if (n <= 0) { close(c); continue; }
-            if (type == KXP_CTL_REVOKE) { shim_log("ctl revoke"); force_revoke("ctl"); close(c); continue; }
-            if (type == KXP_CTL_STATUS) {
-                shim_log("ctl status req");
-                struct kxp_status st; memset(&st, 0, sizeof(st));
-                st.panel_id = 0; st.connected = g_conn_id ? 1 : 0;
-                st.conn_id = g_conn_id; st.crtc_id = g_crtc_id;
-                st.mode_w = g_mode.hdisplay; st.mode_h = g_mode.vdisplay;
-                st.lease_active = (uint32_t)g_lease_active;
-                st.lease_seq = g_lease_seq - 1;
-                st.frame_seq = g_client_frame;
-                if (g_conn >= 0) { struct ucred cr; socklen_t cl3 = sizeof(cr);
-                    if (getsockopt(g_conn, SOL_SOCKET, SO_PEERCRED, &cr, &cl3) == 0) st.client_pid = (uint32_t)cr.pid; }
-                int sn = kxp_send(c, KXP_STATE, req, &st, sizeof(st), -1);
-                shim_log("ctl status reply n=%d size=%zu", sn, sizeof(st));
-                close(c); continue;
+            if (type == KXP_HELLO) {
+                struct kxp_hello *hi = (void *)pl;
+                char name[32]; size_t l = hi->name_len < sizeof(name) - 1 ? hi->name_len : sizeof(name) - 1;
+                memcpy(name, hi->name, l); name[l] = 0;
+                int i = agent_add(c, name);
+                if (i < 0) { close(c); continue; }
+                shim_log("agent registered: %s", name);
+                handle_msg(i, type, req, pl, len);
+            } else if (type == KXP_CTL_REVOKE) {
+                force_revoke("ctl"); close(c);
+            } else if (type == KXP_CTL_SWITCH) {
+                struct kxp_ctl_switch *sw = (void *)pl;
+                size_t l = sw->name_len < sizeof(g_preferred) - 1 ? sw->name_len : sizeof(g_preferred) - 1;
+                memcpy(g_preferred, sw->name, l); g_preferred[l] = 0;
+                shim_log("ctl switch -> %s", g_preferred);
+                if (g_lease_active && g_holder >= 0 && strcmp(g_agents[g_holder].name, g_preferred) != 0) force_revoke("switch");
+                struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;
+                kxp_send(c, KXP_ACK, req, &a, sizeof(a), -1);
+                close(c);
+            } else if (type == KXP_CTL_STATUS) {
+                send_status(c, req); close(c);
+            } else {
+                close(c);
             }
-            if (type != KXP_HELLO) { close(c); continue; }
-            if (g_conn >= 0) {
-                struct ucred cred; socklen_t cl2 = sizeof(cred); int alive = 0;
-                if (getsockopt(g_conn, SOL_SOCKET, SO_PEERCRED, &cred, &cl2) == 0 && cred.pid > 0)
-                    alive = (kill(cred.pid, 0) == 0 || errno == EPERM);
-                if (alive) {
-                    struct kxp_nack nk; memset(&nk, 0, sizeof(nk)); nk.req_id = req; nk.error = KXP_BUSY;
-                    kxp_send(c, KXP_NACK, req, &nk, sizeof(nk), -1);
-                    shim_log("lease busy: pid %d", (int)cred.pid);
-                    close(c); continue;
-                }
-                shim_log("stale client, takeover");
-                force_revoke("stale");
-            }
-            g_conn = c;
-            g_lease_active = 0;
-            handle_msg(KXP_HELLO, req, pl, len);
         }
     }
 }
+
 
 
 /* 自检：确认我们的 CRTC 仍然绑定在面板 connector 上；被 Kodi 抢占就重新 SetCrtc */

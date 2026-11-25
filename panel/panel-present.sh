@@ -11,4 +11,4 @@ if [ -r "$CONF" ]; then
 fi
 for i in $(seq 1 60); do [ -S /tmp/xdg/wayland-1 ] && break; sleep 0.5; done
 [ -S /tmp/xdg/wayland-1 ] || { echo "no wayland socket" >&2; exit 1; }
-exec /usr/local/bin/wl-present --seconds 86400 --fps "$FPS" --log-level 2
+exec /usr/local/bin/wl-present --seconds 86400 --fps "$FPS" --log-level 2 --name wayland

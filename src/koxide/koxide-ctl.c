@@ -1,4 +1,4 @@
-/* koxide-ctl — 副屏控制入口（status / revoke） */
+/* koxide-ctl — 副屏控制入口（status / switch / revoke） */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,16 +6,6 @@
 #include <unistd.h>
 #include <poll.h>
 #include "control_proto.h"
-
-static const char *state_name(uint16_t s) {
-    switch (s) {
-    case 0: return "idle";
-    case 1: return "granted";
-    case 2: return "active";
-    case 3: return "paused";
-    default: return "?";
-    }
-}
 
 int main(int argc, char **argv) {
     const char *cmd = argc > 1 ? argv[1] : "status";
@@ -28,20 +18,32 @@ int main(int argc, char **argv) {
         struct pollfd pf = { s, POLLIN, 0 };
         if (poll(&pf, 1, 2000) <= 0) { fprintf(stderr, "timeout\n"); close(s); return 1; }
         if (kxp_recv(s, &type, &req, pl, &len, NULL) != 1 || type != KXP_STATE) { fprintf(stderr, "bad reply\n"); close(s); return 1; }
-        struct kxp_status *st = (void *)pl;
+        struct kxp_status2 *st = (void *)pl;
         printf("panel      : %u (%s)\n", st->panel_id, st->connected ? "connected" : "absent");
         printf("mode       : %ux%u\n", st->mode_w, st->mode_h);
         printf("connector  : %u  crtc : %u\n", st->conn_id, st->crtc_id);
         printf("lease      : %s  seq=%u\n", st->lease_active ? "active" : "free", st->lease_seq);
+        printf("holder     : %.*s\n", st->holder_len, st->holder);
         printf("client pid : %d\n", (int)st->client_pid);
         printf("frames     : %u\n", st->frame_seq);
+        printf("agents     : %u\n", st->agent_count);
+        for (int i = 0; i < st->agent_count; i++)
+            printf("  - %.*s\n", st->agent_len[i], st->agents[i]);
+        rc = 0;
+    } else if (!strcmp(cmd, "switch") && argc > 2) {
+        struct kxp_ctl_switch sw; memset(&sw, 0, sizeof(sw));
+        size_t n = strlen(argv[2]);
+        if (n > sizeof(sw.name) - 1) n = sizeof(sw.name) - 1;
+        memcpy(sw.name, argv[2], n); sw.name_len = (uint8_t)n;
+        if (kxp_send(s, KXP_CTL_SWITCH, 1, &sw, sizeof(sw), -1)) { perror("send"); return 2; }
+        printf("switch requested -> %s\n", argv[2]);
         rc = 0;
     } else if (!strcmp(cmd, "revoke")) {
         if (kxp_send(s, KXP_CTL_REVOKE, 1, NULL, 0, -1)) { perror("send"); return 2; }
         printf("revoke requested\n");
         rc = 0;
     } else {
-        fprintf(stderr, "usage: koxide-ctl status|revoke\n");
+        fprintf(stderr, "usage: koxide-ctl status|revoke|switch <agent>\n");
         rc = 2;
     }
     close(s);

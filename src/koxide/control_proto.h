@@ -35,6 +35,8 @@ enum kxp_type {
     KXP_OSD_SHOW      = 0x41,
     KXP_CTL_REVOKE    = 0x50,
     KXP_CTL_STATUS    = 0x51,
+    KXP_CTL_SWITCH    = 0x52,
+    KXP_CTL_LIST      = 0x53,
 };
 
 enum kxp_err {
@@ -108,6 +110,31 @@ struct kxp_status {
     uint32_t client_pid;
     uint32_t lease_seq;
     uint32_t frame_seq;
+} __attribute__((packed));
+
+struct kxp_ctl_switch {
+    uint8_t name_len;
+    char name[63];
+} __attribute__((packed));
+
+struct kxp_agent_info {
+    char name[32];
+} __attribute__((packed));
+
+struct kxp_status2 {
+    uint16_t panel_id;
+    uint16_t connected;
+    uint32_t conn_id, crtc_id;
+    uint32_t mode_w, mode_h;
+    uint32_t lease_active;
+    uint32_t client_pid;
+    uint32_t lease_seq;
+    uint32_t frame_seq;
+    uint16_t agent_count;
+    uint8_t  holder_len;
+    char     holder[63];
+    uint8_t  agent_len[8];
+    char     agents[8][32];
 } __attribute__((packed));
 
 struct kxp_osd       { uint16_t panel_id; uint32_t duration_ms; uint8_t text_len; char text[63]; } __attribute__((packed));
