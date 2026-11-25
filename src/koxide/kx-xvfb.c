@@ -283,7 +283,9 @@ int main(int argc, char **argv) {
             if (drmModeSetCrtc(li.drm_fd, li.crtc_id, bufs[next].fb, 0, 0, &li.conn_id, 1, &mode) == 0) {
                 frames++; cur = next;
             } else {
-                kxlog(0, "SetCrtc(fallback) failed errno=%d", errno);
+                kxlog(0, "SetCrtc(fallback) failed errno=%d (lease dead)", errno);
+                close(li.drm_fd); li.drm_fd = -1;
+                goto retry_lease;
             }
             wait_flip(li.drm_fd, s, 50);
         }
