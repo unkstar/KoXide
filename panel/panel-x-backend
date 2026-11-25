@@ -1,0 +1,20 @@
+#!/bin/bash
+# panel-x-backend — 在 211 内互斥地选择唯一的 X 后端
+set -u
+case "${1:-}" in
+  xvfb|dma)
+    systemctl disable --now panel-xorg-present 2>/dev/null
+    systemctl enable --now panel-xvfb panel-kiosk-x panel-x-present panel-touch-x
+    ;;
+  xorg)
+    systemctl disable --now panel-x-present panel-kiosk-x panel-touch-x panel-xvfb 2>/dev/null
+    systemctl enable --now panel-xorg-present
+    ;;
+  status)
+    systemctl is-active panel-xvfb panel-kiosk-x panel-x-present panel-touch-x panel-xorg-present 2>/dev/null
+    exit 0
+    ;;
+  *) echo "usage: panel-x-backend xvfb|dma|xorg|status"; exit 2 ;;
+esac
+echo "--- active ---"
+systemctl is-active panel-x-present panel-xorg-present 2>/dev/null
