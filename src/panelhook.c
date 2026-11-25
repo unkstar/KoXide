@@ -150,7 +150,7 @@ static void *render_thread(void *arg) {
     for (;;) {
         if (!render_on) break;
         int fd = open(pipe_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) { draw_bars(); usleep(300000); continue; }
+        if (fd < 0) { if (!g_lease_active) draw_bars(); usleep(300000); continue; }
         int fl = fcntl(fd, F_GETFL, 0);
         if (fl >= 0) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
         int eof = 0;
