@@ -145,3 +145,33 @@ koxide-agent status          # backend / fps / 当前 presenter / 租约
 | `/var/log/koxide/agent.log`（212） | agent：后端选择与 presenter 起停 |
 | `/var/log/kx-inject.log` / `kx-xinject.log`（212） | 触摸注入 |
 | `/var/log/panel-present.log` / `sway.log` / `chromium.log`（212） | 显示服务器 |
+
+## 切换协议（后台/恢复）
+
+垫片与客户端约定：**让出显示器的容器自行进入后台（停止输出、停止申请租约），收到前台通知再重新申请**。
+
+| 消息 | 方向 | 语义 |
+|---|---|---|
+| PAUSE_REQ | 垫片 → 客户端 | 停止扫描输出；reason=background 时同时停止申请租约 |
+| PAUSE_ACK | 客户端 → 垫片 | 已进入后台 |
+| RESUME | 垫片 → 客户端 | 你被选中，可以申请租约 |
+| PING/PONG | 双向 | 存活探测（连续 3 次无 PONG 才清理） |
+
+垫片在以下时机发消息：CTL_SWITCH 时向目标发 RESUME；授予成功后向其他源广播 PAUSE(background)；租约变空且无 preferred 时广播 RESUME；每 3 秒向非持有者发 PING。
+
+**客户端必须应答 PING**，否则等待租约期间会被判定无响应并清理，导致切换找不到目标。
+
+## 排障经验
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 列表里同名源出现很多条 | 客户端 NACK 后关闭重连，或遗留旧进程 | 客户端 NACK 后保持连接；清理旧进程 |
+| switch 被拒绝但不报错 | 错误输出在 stderr | 检查 koxide-ctl switch 的 stderr |
+| 租约空闲但谁都拿不到 | preferred 残留（目标已消失） | 垫片在 LEASE_REQ 时校验并清除 |
+| connect failed errno=11 | 垫片监听队列被重连风暴塞满 | 先清理每秒重连的客户端 |
+| 旧 panel-kiosk.service 仍在跑 | 早期单脚本栈未禁用 | systemctl disable --now panel-kiosk |
+| wayland-1 socket 存在但连不上 | sway 已死，socket 是残留 | 重启 panel-display 再起 panel-present |
+| SetCrtc 返回 EINVAL | 用了伪造的 drmModeModeInfo | 从 connector 读真实 mode |
+| PageFlip 返回 ENOENT | 租约 fd 上翻页不被支持 | 退化为 drmModeSetCrtc 刷新 |
+| --no-shm / --dma 段错误 | img 为 NULL 仍被解引用 | 判空并回退 XGetImage 路径 |
+| xvfb+dma 在容器内崩溃 | 容器只有 renderD128、无 card 设备 | 需要真实 DRM card；gbm 失败时明确报错 |
