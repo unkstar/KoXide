@@ -14,6 +14,7 @@
 #include <wayland-client.h>
 #include "export-dmabuf-unstable-v1-client.h"
 #include "control_proto.h"
+#include "osd.h"
 
 #define POOL 3
 static struct zwlr_export_dmabuf_manager_v1 *manager;
@@ -203,6 +204,7 @@ int main(int argc, char **argv) {
     wl_display_roundtrip(wl);
     wl_display_roundtrip(wl);
     if (!manager || !output) { fprintf(stderr, "missing manager/output\n"); return 1; }
+    osd_init(wl, output);
 
     for (;;) {
         int s = kx_hello();
@@ -213,6 +215,7 @@ int main(int argc, char **argv) {
 
         int first = 1, revoked = 0;
         while (!revoked) {
+            osd_tick();
             if (kx_poll(s, &revoked) == 0 && revoked) break;
             memset(&fs, 0, sizeof(fs));
             struct zwlr_export_dmabuf_frame_v1 *fr = zwlr_export_dmabuf_manager_v1_capture_output(manager, 0, output);
@@ -252,6 +255,7 @@ int main(int argc, char **argv) {
                     fst.lease_seq = 0; fst.frame_seq = (uint32_t)g_frame_seq;
                     kxp_send(s, KXP_FIRST_FRAME, 3, &fst, sizeof(fst), -1);
                     printf("SetCrtc ok fb=%u\n", fb);
+                    osd_show(3000);
                 } else printf("SetCrtc failed rc=%d errno=%d\n", krc, errno);
             } else {
                 krc = drmModePageFlip(drmfd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
