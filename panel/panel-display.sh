@@ -20,7 +20,8 @@ sleep 1
 rm -rf /tmp/xdg; mkdir -p /tmp/xdg; chmod 700 /tmp/xdg
 if [ -d /host-udev/data ]; then rm -rf /run/udev; ln -s /host-udev /run/udev; fi
 
-setsid sway > /var/log/sway.log 2>&1 &
+sway > /var/log/sway.log 2>&1 &
+SWAY_PID=$!
 for i in $(seq 1 40); do [ -S /tmp/xdg/wayland-1 ] && break; sleep 0.5; done
 [ -S /tmp/xdg/wayland-1 ] || { echo "sway failed" >&2; tail -3 /var/log/sway.log >&2; exit 1; }
 
@@ -39,6 +40,6 @@ setsid chromium --ozone-platform=wayland --enable-features=UseOzonePlatform --ki
   "$URL" > /var/log/chromium.log 2>&1 &
 
 echo "display up: $W x $H, chromium launched"
-while pgrep -x sway >/dev/null 2>&1; do sleep 2; done
-echo "sway exited" >&2
+wait "$SWAY_PID"
+echo "sway exited rc=$?" >&2
 exit 1
