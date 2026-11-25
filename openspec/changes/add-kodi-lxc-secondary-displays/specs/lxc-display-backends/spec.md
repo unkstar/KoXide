@@ -165,3 +165,30 @@
 - **WHEN** 配置的主屏在启动时不存在
 - **THEN** `koxide-check` 在所有已连接的屏上显示提示：`F1 = run koxide-setup`、`Esc = skip`
 - **AND** F1 进入交互式 setup；Esc 或 30 秒无输入则写禁用标志并让 Kodi 启动（垫片禁用，Kodi 自行选屏）
+### Requirement: 垫片必须在不重启 Kodi 的情况下响应面板插拔
+
+实现 MUST 检测副屏连接状态的变化，并在运行中完成初始化或清理。
+
+#### Scenario: Kodi 启动后才插上副屏
+
+- **WHEN** Kodi 启动时副屏不存在，之后被插上
+- **THEN** 垫片在巡检周期内重新 `SetCrtc` 占屏、隐藏 plane、启动租约服务
+- **AND** 不需要重启 Kodi，客户端可立即申请租约
+
+#### Scenario: 运行中拔掉副屏
+
+- **WHEN** 正在出租的副屏被拔掉
+- **THEN** 垫片撤销租约、停止租约服务、释放帧池
+- **AND** 保持进程与源列表状态，面板重新插入后恢复
+
+#### Scenario: 运行中换屏
+
+- **WHEN** 拔掉后插入另一块屏
+- **THEN** 按收养规则处理新屏（单候选自动收养、多候选提示 setup）
+- **AND** 完成后恢复给上次活动的源
+
+#### Scenario: 隐藏过滤是动态的
+
+- **WHEN** Kodi 在运行中重新调用 `drmModeGetResources`
+- **THEN** 垫片按当前状态过滤掉所有非主屏连接器
+- **AND** 运行中才插上的副屏同样不可见
