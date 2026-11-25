@@ -107,21 +107,29 @@ static int kx_hello(void) {
 }
 
 static int g_bg = 0;
+static int g_push_fd = -1;
+static uint32_t g_push_conn, g_push_crtc, g_push_seq;
 
 
 static int kx_poll_wait(int s, int ms) {
-    unsigned long deadline = now_ms_local() + (unsigned long)ms;
+    unsigned long deadline = (ms > 0) ? now_ms_local() + (unsigned long)ms : 0;
     for (;;) {
         unsigned long now = now_ms_local();
-        if (now >= deadline) return 0;
+        if (ms > 0 && now >= deadline) return 0;
         struct pollfd pf = { s, POLLIN, 0 };
-        int pr = poll(&pf, 1, (int)(deadline - now));
+        int pr = poll(&pf, 1, (ms > 0) ? (int)(deadline - now) : -1);
         if (pr < 0) return 0;
         if (pr == 0) return 0;                 /* 超时 */
         uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl); int fd = -1;
         int n = kxp_recv(s, &t, &r, pl, &len, &fd);
         if (n == 0) return -1;                 /* 连接已断 */
         if (n < 0) continue;                   /* 无消息，继续等 */
+        if (t == KXP_LEASE_GRANT && fd >= 0) {
+            struct kxp_lease_grant *g = (void *)pl;
+            g_push_fd = fd; g_push_conn = g->conn_id; g_push_crtc = g->crtc_id; g_push_seq = g->lease_seq;
+            fd = -1;   /* 交给主循环 */
+            return 2;
+        }
         if (t == KXP_PING) kxp_send(s, KXP_PONG, r, NULL, 0, -1);
         else if (t == KXP_PAUSE_REQ) {
             struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = r; a.status = KXP_OK;
@@ -274,9 +282,19 @@ int main(int argc, char **argv) {
     for (;;) {
         if (s < 0) { s = kx_hello(); if (s < 0) { sleep(1); continue; } }
         uint32_t conn = 0, crtc = 0; drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
+        if (g_push_fd >= 0) {
+            /* 垫片主动推送的租约：直接使用 */
+            int drmfd = g_push_fd; g_push_fd = -1; conn = g_push_conn; crtc = g_push_crtc;
+            drmModeConnectorPtr c = drmModeGetConnector(drmfd, conn);
+            if (c && c->count_modes) mode = c->modes[0];
+            if (c) drmModeFreeConnector(c);
+            kxlog(2, "lease fd=%d (pushed) crtc=%u %dx%d seq=%u", drmfd, crtc, mode.hdisplay, mode.vdisplay, g_push_seq);
+            goto have_lease;
+        }
         int drmfd = kx_lease(s, &conn, &crtc, &mode);
+        have_lease:
         if (drmfd < 0) {
-            int wr = kx_poll_wait(s, 5000);
+            int wr = kx_poll_wait(s, -1);
             kxlog(2, "standby wait=%d errno=%d", wr, errno);
             if (wr < 0) { close(s); s = -1; }
             continue;

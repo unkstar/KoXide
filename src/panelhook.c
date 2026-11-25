@@ -754,11 +754,15 @@ static void *lease_server(void *arg) {
                 }
                 memcpy(g_preferred, want, l); g_preferred[l] = 0;
                 g_pref_deadline = now_ms_local_shim() + 15000;
-                { int ti = agent_index(want);
-                  if (ti >= 0) { kxp_send(g_agents[ti].fd, KXP_RESUME, 0, NULL, 0, -1);
-                                 shim_log("send RESUME to %s", want); } }
+                int ti = agent_index(want);
                 shim_log("ctl switch -> %s", g_preferred);
                 if (g_lease_active && g_holder >= 0 && strcmp(g_agents[g_holder].name, g_preferred) != 0) force_revoke("switch");
+                if (ti >= 0) {
+                    kxp_send(g_agents[ti].fd, KXP_RESUME, 0, NULL, 0, -1);
+                    /* 主动交付：垫片已收回租约，直接把 lease 推给目标，不需要对端再申请 */
+                    if (!g_lease_active || g_holder != ti) grant_to(ti, req);
+                    shim_log("handoff: lease pushed to %s", want);
+                }
                 struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;
                 kxp_send(c, KXP_ACK, req, &a, sizeof(a), -1);
                 close(c);

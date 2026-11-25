@@ -29,11 +29,15 @@ int main(int argc, char **argv) {
             if (s < 0) { logmsg("connect failed errno=%d", errno); sleep(1); continue; }
         }
         struct kx_lease_info li; memset(&li, 0, sizeof(li)); li.drm_fd = -1;
-        if (kx_lease_req(s, &li) != 0) {
-            /* 待命：等 RESUME 再申请；连接断开才重连 */
-            if (kx_wait_resume(s, 5000) < 0) { close(s); s = -1; }
-            continue;
-        }
+        kx_push_target = &li;
+        int lr = kx_lease_req(s, &li);
+        if (lr != 0) {
+            /* 待命：阻塞等 RESUME 或推送来的租约 */
+            int wr = kx_wait_resume(s, -1);
+            kx_push_target = NULL;
+            if (wr == 2) { /* 已收到推送的 lease，li 已填好 */ }
+            else { if (wr < 0) { close(s); s = -1; } continue; }
+        } else kx_push_target = NULL;
         logmsg("lease fd=%d crtc=%u %ux%u seq=%u", li.drm_fd, li.crtc_id, li.w, li.h, li.lease_seq);
 
         int flags = fcntl(li.drm_fd, F_GETFD);

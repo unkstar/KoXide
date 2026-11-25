@@ -1,6 +1,7 @@
-<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<?xml version="1.0" encoding="UTF-8"?>
 <settings>
-  <category id="general" label="一般">
-    <setting id="switch_key" type="string" label="切换快捷键（例如 ctrl+alt+s）" default="ctrl+alt+s"/>
+  <category label="32000">
+    <setting id="switch_key" type="text" label="32001" default="ctrl+alt+s"/>
+    <setting id="cycle_key" type="text" label="32002" default="ctrl+alt+z"/>
   </category>
 </settings>

@@ -11,11 +11,13 @@
 #include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
+#include <X11/extensions/Xdamage.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include "kx_lease.h"
@@ -27,6 +29,11 @@ static void kxlog(int lvl, const char *fmt, ...) {
     if (lvl > g_log) return;
     va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
     fputc(10, stderr);
+}
+
+static unsigned long now_us(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long)(ts.tv_sec * 1000000UL + ts.tv_nsec / 1000);
 }
 
 static unsigned long now_ms(void) {
@@ -129,10 +136,12 @@ int main(int argc, char **argv) {
     int use_dma = 0;
     int no_shm = 0;
     const char *aname = "xvfb-pipe";
+    const char *fbdir = NULL;
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--name")) aname = argv[i + 1];
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--display") && i + 1 < argc) disp = argv[++i];
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--fbdir") && i + 1 < argc) fbdir = argv[++i];
         else if (!strcmp(argv[i], "--dma")) use_dma = 1;
         else if (!strcmp(argv[i], "--no-shm")) no_shm = 1;
         else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) g_log = atoi(argv[++i]);
@@ -159,10 +168,14 @@ int main(int argc, char **argv) {
   retry_lease:
     for (;;) {
         kxlog(3, "lease: requesting");
+        kx_push_target = &li;
         int lr = kx_lease_req(s, &li);
-        if (lr == 0) break;
+        if (lr == 0) { kx_push_target = NULL; break; }
         kxlog(2, "lease failed errno=%d (standby: 等 RESUME 再申请)", errno);
-        if (kx_wait_resume(s, 5000) < 0) { close(s); s = kx_connect(aname); if (s < 0) sleep(1); }
+        int wr = kx_wait_resume(s, -1);
+        kx_push_target = NULL;
+        if (wr == 2) break;                 /* 垫片已把租约推过来 */
+        if (wr < 0) { close(s); s = kx_connect(aname); if (s < 0) sleep(1); }
         if (kx_poll(s)) { /* 撤销：保持同一连接，继续申请，避免从注册表消失 */ }
     }
     kxlog(2, "lease crtc=%u %ux%u seq=%u", li.crtc_id, li.w, li.h, li.lease_seq);
@@ -171,16 +184,35 @@ int main(int argc, char **argv) {
     XImage *img = NULL;
     XShmSegmentInfo shm;
     memset(&shm, 0, sizeof(shm));
+    img = NULL;
     if (!no_shm) {
-        XImage *img = NULL;
-    XShmSegmentInfo shm;
-        img = XShmCreateImage(dpy, DefaultVisual(dpy, scr), (unsigned)DefaultDepth(dpy, scr), ZPixmap, NULL, &shm, w, h);
-        if (!img) { kxlog(0, "XShmCreateImage failed -> fallback to XGetImage"); no_shm = 1; }
-        shm.shmid = shmget(IPC_PRIVATE, (size_t)img->bytes_per_line * img->height, IPC_CREAT | 0600);
-        if (shm.shmid < 0) { kxlog(0, "shmget failed"); return 1; }
-        img->data = (char *)shmat(shm.shmid, NULL, 0);
-        shm.shmaddr = img->data; shm.readOnly = False;
-        if (!XShmAttach(dpy, &shm)) { kxlog(0, "XShmAttach failed"); return 1; }
+        img = XShmCreateImage(dpy, DefaultVisual(dpy, scr), (unsigned)DefaultDepth(dpy, scr),
+                              ZPixmap, NULL, &shm, w, h);
+        if (!img) {
+            kxlog(0, "XShmCreateImage failed -> fallback to XGetImage");
+            no_shm = 1;
+        } else {
+            shm.shmid = shmget(IPC_PRIVATE, (size_t)img->bytes_per_line * img->height, IPC_CREAT | 0600);
+            if (shm.shmid < 0) {
+                kxlog(0, "shmget failed errno=%d -> fallback", errno);
+                no_shm = 1; img = NULL;
+            } else {
+                img->data = (char *)shmat(shm.shmid, NULL, 0);
+                if (img->data == (char *)-1) {
+                    kxlog(0, "shmat failed errno=%d -> fallback", errno);
+                    img->data = NULL; no_shm = 1; img = NULL;
+                } else {
+                    shm.shmaddr = img->data; shm.readOnly = False;
+                    if (!XShmAttach(dpy, &shm)) {
+                        kxlog(0, "XShmAttach failed -> fallback");
+                        no_shm = 1; img = NULL;
+                    } else {
+                        XSync(dpy, False);
+                        kxlog(2, "XShm ready: %dx%d bpl=%d", img->width, img->height, img->bytes_per_line);
+                    }
+                }
+            }
+        }
     }
 
     kxlog(2, "step: alloc bufs");
@@ -252,6 +284,37 @@ int main(int argc, char **argv) {
         struct kxp_first f; f.lease_seq = li.lease_seq; f.frame_seq = 1;
         kxp_send(s, KXP_FIRST_FRAME, 3, &f, sizeof(f), -1);
     }
+    int dmg_ev = 0, dmg_err = 0;
+    Damage dmg = 0;
+    int have_dmg = XDamageQueryExtension(dpy, &dmg_ev, &dmg_err);
+    if (have_dmg) {
+        dmg = XDamageCreate(dpy, root, XDamageReportNonEmpty);
+        XSync(dpy, False);
+        kxlog(2, "XDamage enabled (event=%d)", dmg_ev);
+    } else {
+        kxlog(0, "XDamage unavailable, capturing every frame");
+    }
+    int force_capture = 1;
+
+    int fb_fd = -1; size_t fb_off = 0;
+    uint8_t *stage_buf = NULL;
+    if (fbdir && use_dma) stage_buf = malloc((size_t)w * h * 4);
+    if (fbdir) {
+        char path[256];
+        snprintf(path, sizeof(path), "%s/Xvfb_screen0", fbdir);
+        int ffd = open(path, O_RDONLY);
+        struct stat st;
+        if (ffd >= 0 && fstat(ffd, &st) == 0) {
+            size_t need = (size_t)w * h * 4;
+            if ((size_t)st.st_size >= need) {
+                fb_off = (size_t)st.st_size - need;
+                fb_fd = ffd;
+                kxlog(2, "fbdir capture(pre): %s size=%zu off=%zu", path, (size_t)st.st_size, fb_off);
+            } else kxlog(0, "fbdir file too small: %zu < %zu", (size_t)st.st_size, need);
+        } else kxlog(0, "fbdir open failed: %s errno=%d", path, errno);
+        if (ffd >= 0 && fb_fd < 0) close(ffd);
+    }
+
     unsigned long osd_until = now_ms() + 3000;
     int osd_drawn = 1;
 
@@ -263,9 +326,65 @@ int main(int argc, char **argv) {
             close(li.drm_fd); li.drm_fd = -1;
             goto retry_lease;
         }
-        int next = 1 - cur;
-        memcpy(bufs[next].map, bufs[cur].map, (size_t)bufs[cur].pitch * h);
-        if (no_shm) {
+        static unsigned long c_ok, c_ebusy, c_fail, c_timeout, c_setcrtc, t_report;
+        unsigned long t_frame_us = now_us();
+        unsigned long u0 = t_frame_us;
+        int next = (cur + 1) % 2;
+        int dx0 = 0, dy0 = 0, dx1 = w, dy1 = h;
+        if (have_dmg && !force_capture) {
+            XSync(dpy, False);
+            int got_dmg = 0;
+            dx0 = w; dy0 = h; dx1 = 0; dy1 = 0;
+            while (XPending(dpy)) {
+                XEvent ev; XNextEvent(dpy, &ev);
+                if (ev.type == dmg_ev + XDamageNotify) {
+                    XDamageNotifyEvent *de = (XDamageNotifyEvent *)&ev;
+                    int ax0 = de->area.x, ay0 = de->area.y;
+                    int ax1 = ax0 + de->area.width, ay1 = ay0 + de->area.height;
+                    if (ax0 < 0) ax0 = 0; if (ay0 < 0) ay0 = 0;
+                    if (ax1 > w) ax1 = w; if (ay1 > h) ay1 = h;
+                    if (ax0 < dx0) dx0 = ax0; if (ay0 < dy0) dy0 = ay0;
+                    if (ax1 > dx1) dx1 = ax1; if (ay1 > dy1) dy1 = ay1;
+                    got_dmg = 1;
+                }
+            }
+            if (got_dmg) XDamageSubtract(dpy, dmg, None, None);
+            if (!got_dmg) { usleep(3000); continue; }
+        }
+        force_capture = 0;
+        if (fb_fd >= 0 && stage_buf) {
+            size_t rowbytes = (size_t)w * 4;
+            if (dx0 == 0 && dx1 == w) {
+                size_t n = (size_t)(dy1 - dy0) * rowbytes;
+                ssize_t got = pread(fb_fd, stage_buf + (size_t)dy0 * rowbytes, n,
+                                    (off_t)(fb_off + (size_t)dy0 * rowbytes));
+                if (got == (ssize_t)n)
+                    for (int y = dy0; y < dy1; y++)
+                        memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, stage_buf + (size_t)y * rowbytes, rowbytes);
+            } else {
+                for (int y = dy0; y < dy1; y++) {
+                    size_t off = (size_t)fb_off + ((size_t)y * w + (size_t)dx0) * 4;
+                    size_t n = (size_t)(dx1 - dx0) * 4;
+                    if (pread(fb_fd, stage_buf + (size_t)y * rowbytes + (size_t)dx0 * 4, n, (off_t)off) == (ssize_t)n)
+                        memcpy(bufs[next].map + (size_t)y * bufs[next].pitch + (size_t)dx0 * 4,
+                               stage_buf + (size_t)y * rowbytes + (size_t)dx0 * 4, n);
+                }
+            }
+        } else if (fb_fd >= 0 && (size_t)bufs[next].pitch == (size_t)w * 4) {
+            size_t rowbytes = (size_t)w * 4;
+            if (dx0 == 0 && dx1 == w) {
+                size_t n = (size_t)(dy1 - dy0) * rowbytes;
+                ssize_t got = pread(fb_fd, bufs[next].map + (size_t)dy0 * rowbytes, n,
+                                    (off_t)(fb_off + (size_t)dy0 * rowbytes));
+                if (got != (ssize_t)n) kxlog(0, "fbdir pread short: %zd", got);
+            } else {
+                for (int y = dy0; y < dy1; y++) {
+                    size_t off = (size_t)fb_off + ((size_t)y * w + (size_t)dx0) * 4;
+                    size_t n = (size_t)(dx1 - dx0) * 4;
+                    pread(fb_fd, bufs[next].map + (size_t)y * rowbytes + (size_t)dx0 * 4, n, (off_t)off);
+                }
+            }
+        } else if (no_shm) {
             XImage *im1 = XGetImage(dpy, root, 0, 0, (unsigned)w, (unsigned)h, AllPlanes, ZPixmap);
             if (im1) { for (int y = 0; y < (int)h; y++) memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, im1->data + (size_t)y * im1->bytes_per_line, (size_t)w * 4); XDestroyImage(im1); }
         } else {
@@ -274,22 +393,36 @@ int main(int argc, char **argv) {
                 for (int y = 0; y < (int)h; y++)
                     memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
         }
+        unsigned long u1 = now_us();
         if (now_ms() < osd_until) {
             if (0) draw_osd(bufs[next].map, w, h, bufs[next].pitch, "INPUT: XVFB", 3);
         }
+        unsigned long u2 = now_us();
         if (drmModePageFlip(li.drm_fd, li.crtc_id, bufs[next].fb, DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0) {
             frames++;
             int wr = wait_flip(li.drm_fd, s, 200);
+            if (wr == -2) c_timeout++;
             if (wr == -1) {
                 kxlog(1, "revoked during flip (保持连接，回待命)");
                 close(li.drm_fd); li.drm_fd = -1;
                 goto retry_lease;
             }
-            cur = next;
+            cur = next; c_ok++;
+            { static unsigned long a_cap, a_copy, a_flip, n_f; static unsigned long t_last;
+              unsigned long u3 = now_us();
+              a_cap += (u1 - u0); a_copy += (u2 - u1); a_flip += (u3 - u2); n_f++;
+              if (t_last == 0) t_last = u3;
+              if (u3 - t_last >= 5000000) {
+                  kxlog(2, "frame avg: cap=%luus copy=%luus flip=%luus total=%luus n=%lu -> %.1f fps",
+                        a_cap / n_f, a_copy / n_f, a_flip / n_f, (a_cap + a_copy + a_flip) / n_f, n_f,
+                        n_f * 1000000.0 / (double)(u3 - t_last));
+                  a_cap = a_copy = a_flip = 0; n_f = 0; t_last = u3;
+              }
+            }
         } else {
             /* PageFlip 在租约 fd 上可能不被支持：退化为 SetCrtc 刷新 */
             if (drmModeSetCrtc(li.drm_fd, li.crtc_id, bufs[next].fb, 0, 0, &li.conn_id, 1, &mode) == 0) {
-                frames++; cur = next;
+                frames++; cur = next; c_setcrtc++;
             } else {
                 kxlog(0, "SetCrtc(fallback) failed errno=%d (lease dead)", errno);
                 close(li.drm_fd); li.drm_fd = -1;
@@ -302,7 +435,27 @@ int main(int argc, char **argv) {
             kxlog(2, "stats flips=%llu in %lums (%.1f fps)", frames, el, frames * 1000.0 / (double)el);
             frames = 0; t0 = now_ms();
         }
-        if (fps > 0) usleep((useconds_t)(1000000 / fps));
+        { unsigned long tn = now_us();
+          if (t_report == 0) t_report = tn;
+          if (tn - t_report >= 5000000) {
+              kxlog(2, "branches pageflip_ok=%lu setcrtc_fallback=%lu ebusy=%lu fail=%lu timeout=%lu", c_ok, c_setcrtc, c_ebusy, c_fail, c_timeout);
+              c_ok = c_setcrtc = c_ebusy = c_fail = c_timeout = 0; t_report = tn;
+          }
+        }
+        if (fps > 0) {
+            static unsigned long long next_deadline = 0;
+            unsigned long step = (unsigned long)(1000000 / fps);
+            unsigned long now = now_us();
+            if (next_deadline == 0 || (unsigned long long)now > next_deadline + (unsigned long long)step * 4ULL)
+                next_deadline = (unsigned long long)now;
+            next_deadline += step;
+            if ((unsigned long long)now < next_deadline) {
+                struct timespec ts;
+                ts.tv_sec = (time_t)(next_deadline / 1000000ULL);
+                ts.tv_nsec = (long)((next_deadline % 1000000ULL) * 1000ULL);
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+            }
+        }
     }
     close(s);
     return 1;
