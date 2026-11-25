@@ -9,12 +9,28 @@
 #include <time.h>
 #include <poll.h>
 #include <sys/time.h>
+#include <sys/mman.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <wayland-client.h>
 #include "export-dmabuf-unstable-v1-client.h"
 #include "control_proto.h"
 #include "osd.h"
+#include <stdarg.h>
+
+/* 日志级别：0=error 1=warn 2=info 3=debug */
+static int g_log_level = 2;
+static unsigned long now_ms_local(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+static void kxlog(int lvl, const char *fmt, ...) {
+    if (lvl > g_log_level) return;
+    static const char *tag[] = { "E", "W", "I", "D" };
+    fprintf(stderr, "[%s] ", tag[lvl < 0 ? 0 : (lvl > 3 ? 3 : lvl)]);
+    va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+    fputc('\n', stderr);
+}
 
 #define POOL 3
 static struct zwlr_export_dmabuf_manager_v1 *manager;
@@ -108,7 +124,7 @@ static int kx_lease(int s, uint32_t *conn, uint32_t *crtc, drmModeModeInfo *mode
             if (!c || !c->count_modes) { if (c) drmModeFreeConnector(c); close(fd); return -1; }
             *mode = c->modes[g->mode_index < (uint32_t)c->count_modes ? g->mode_index : 0];
             drmModeFreeConnector(c);
-            printf("lease fd=%d crtc=%u %dx%d seq=%u\n", fd, *crtc, mode->hdisplay, mode->vdisplay, g->lease_seq);
+            kxlog(2, "lease fd=%d crtc=%u %dx%d seq=%u", fd, *crtc, mode->hdisplay, mode->vdisplay, g->lease_seq);
             return fd;
         }
         if (type == KXP_PING) kxp_send(s, KXP_PONG, req, NULL, 0, -1);
@@ -127,7 +143,7 @@ static int kx_poll(int s, int *revoked) {
             struct kxp_pause_ack a; memset(&a, 0, sizeof(a));
             a.last_frame = (uint32_t)g_frame_seq; a.accepted = 1;
             kxp_send(s, KXP_PAUSE_ACK, req, &a, sizeof(a), -1);
-            printf("paused at frame %llu\n", (unsigned long long)g_frame_seq);
+            kxlog(2, "paused at frame %llu", (unsigned long long)g_frame_seq);
             break;
         }
         case KXP_LEASE_REVOKE: *revoked = 1; break;
@@ -193,7 +209,16 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     int fps = 30;
-    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--fps") && i + 1 < argc) { fps = atoi(argv[++i]); if (fps < 1) fps = 1; if (fps > 240) fps = 240; }
+    int probe_static = 0;
+    int probe_solid = 0;
+    int no_flip_event = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--fps") && i + 1 < argc) { fps = atoi(argv[++i]); if (fps < 1) fps = 1; if (fps > 240) fps = 240; }
+        else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) { g_log_level = atoi(argv[++i]); if (g_log_level < 0) g_log_level = 0; if (g_log_level > 3) g_log_level = 3; }
+        else if (!strcmp(argv[i], "--probe-static")) probe_static = 1;
+        else if (!strcmp(argv[i], "--probe-solid")) probe_solid = 1;
+        else if (!strcmp(argv[i], "--no-flip-event")) no_flip_event = 1;
+    }
     int frame_us = 1000000 / fps;
     for (int i = 0; i < POOL; i++) pool[i].fd = -1;
 
@@ -213,7 +238,57 @@ int main(int argc, char **argv) {
         int drmfd = kx_lease(s, &conn, &crtc, &mode);
         if (drmfd < 0) { close(s); sleep(1); continue; }
 
+
+        if (probe_solid) {
+            uint32_t h = 0, pitch = 0, fbs = 0; uint64_t size = 0;
+            int rc1 = drmModeCreateDumbBuffer(drmfd, mode.hdisplay, mode.vdisplay, 32, 0, &h, &pitch, &size);
+            if (rc1) kxlog(0, "probe-solid dumb rc=%d errno=%d", rc1, errno);
+            int rc2 = rc1 ? -1 : drmModeAddFB(drmfd, mode.hdisplay, mode.vdisplay, 24, 32, pitch, h, &fbs);
+            if (!rc1 && rc2) kxlog(0, "probe-solid addfb rc=%d errno=%d", rc2, errno);
+            if (rc1 == 0 && rc2 == 0) {
+                uint64_t off = 0; void *map = NULL;
+                if (drmModeMapDumbBuffer(drmfd, h, &off) == 0)
+                    map = mmap(NULL, (size_t)pitch * mode.vdisplay, PROT_READ | PROT_WRITE, MAP_SHARED, drmfd, (off_t)off);
+                if (map && map != MAP_FAILED) {
+                    unsigned char *px = (unsigned char *)map;
+                    for (uint32_t y = 0; y < mode.vdisplay; y++) {
+                        unsigned char *row = px + (size_t)y * pitch;
+                        int band = (int)(y * 8 / mode.vdisplay);
+                        for (uint32_t x = 0; x < mode.hdisplay; x++) {
+                            unsigned char *q = row + (size_t)x * 4;
+                            q[0] = (unsigned char)(band & 1 ? 255 : 0);
+                            q[1] = (unsigned char)(band & 2 ? 255 : 0);
+                            q[2] = (unsigned char)(band & 4 ? 255 : 0);
+                            q[3] = 255;
+                        }
+                    }
+                    drmModeSetCrtc(drmfd, crtc, fbs, 0, 0, &conn, 1, &mode);
+                    kxlog(2, "probe-solid: fb=%u flipping at %d fps event=%d", fbs, fps, !no_flip_event);
+                    int srev = 0;
+                    unsigned long long n = 0, errs = 0; unsigned long t0 = now_ms_local();
+                    while (!srev) {
+                        osd_tick();
+                        if (kx_poll(s, &srev) == 0 && srev) break;
+                        int pr = drmModePageFlip(drmfd, crtc, fbs, no_flip_event ? 0 : DRM_MODE_PAGE_FLIP_EVENT, NULL);
+                        if (pr == 0) {
+                            if (!no_flip_event) {
+                                int w = wait_flip(drmfd, s, 200, &srev);
+                                if (w == -1) break;
+                                if (w == -2) { errs++; kxlog(1, "solid flip wait timeout"); }
+                            }
+                        } else { errs++; kxlog(0, "solid PageFlip rc=%d errno=%d", pr, errno); }
+                        n++;
+                        unsigned long el = now_ms_local() - t0;
+                        if (el >= 5000) { kxlog(2, "solid flips=%llu errs=%llu in %lums (%.1f fps)", n, errs, el, n * 1000.0 / (double)el); n = 0; errs = 0; t0 = now_ms_local(); }
+                        usleep(frame_us);
+                    }
+                }
+            }
+            break;
+        }
         int first = 1, revoked = 0;
+        unsigned long long stat_flips = 0, stat_errs = 0;
+        unsigned long stat_t0 = now_ms_local();
         while (!revoked) {
             osd_tick();
             if (kx_poll(s, &revoked) == 0 && revoked) break;
@@ -254,25 +329,65 @@ int main(int argc, char **argv) {
                     struct kxp_first fst; memset(&fst, 0, sizeof(fst));
                     fst.lease_seq = 0; fst.frame_seq = (uint32_t)g_frame_seq;
                     kxp_send(s, KXP_FIRST_FRAME, 3, &fst, sizeof(fst), -1);
-                    printf("SetCrtc ok fb=%u\n", fb);
+                    kxlog(2, "SetCrtc ok fb=%u", fb);
                     osd_show(3000);
-                } else printf("SetCrtc failed rc=%d errno=%d\n", krc, errno);
+                } else kxlog(0, "SetCrtc failed rc=%d errno=%d", krc, errno);
             } else {
                 krc = drmModePageFlip(drmfd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
                 if (krc == 0) {
                     g_frame_seq++;
                     int w = wait_flip(drmfd, s, 200, &revoked);
                     if (w == -1) break;
-                } else if (errno != EBUSY) {
-                    printf("PageFlip failed rc=%d errno=%d\n", krc, errno);
+                    if (w == -2) kxlog(1, "flip wait timeout frame=%llu", (unsigned long long)g_frame_seq);
+                } else {
+                    kxlog(0, "PageFlip failed rc=%d errno=%d frame=%llu", krc, errno, (unsigned long long)g_frame_seq);
                 }
+            }
+            if (probe_static) {
+                uint32_t fixed_fb = fb;
+                unsigned long long n = 0, errs = 0;
+                unsigned long t0 = now_ms_local();
+                kxlog(2, "probe-static: flipping fixed fb=%u", fixed_fb);
+                while (!revoked) {
+                    osd_tick();
+                    if (kx_poll(s, &revoked) == 0 && revoked) break;
+                    int pr2 = drmModePageFlip(drmfd, crtc, fixed_fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
+                    if (pr2 == 0) {
+                        int w = wait_flip(drmfd, s, 200, &revoked);
+                        if (w == -1) break;
+                        if (w == -2) { errs++; kxlog(1, "probe flip wait timeout"); }
+                    } else {
+                        errs++;
+                        kxlog(0, "probe PageFlip rc=%d errno=%d", pr2, errno);
+                        int rv = 0; wait_flip(drmfd, s, 100, &rv);
+                    }
+                    n++;
+                    unsigned long el = now_ms_local() - t0;
+                    if (el >= 5000) {
+                        kxlog(2, "probe flips=%llu errs=%llu in %lums (%.1f fps)",
+                              n, errs, el, n * 1000.0 / (double)el);
+                        n = 0; errs = 0; t0 = now_ms_local();
+                    }
+                    usleep(frame_us);
+                }
+                break;
             }
             if (krc != 0 && errno == EBUSY) { int rv = 0; wait_flip(drmfd, s, 100, &rv); if (rv) break; idx = (idx + 1) % POOL; continue; }
             if (krc != 0) {
-                printf("lease lost, re-acquiring\n");
+                kxlog(1, "lease lost, re-acquiring");
                 for (int k = 0; k < POOL; k++) { slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
                 close(drmfd); drmfd = -1;
                 break;
+            }
+            stat_flips++;
+            if (krc != 0) stat_errs++;
+            {
+                unsigned long el = now_ms_local() - stat_t0;
+                if (el >= 30000) {
+                    kxlog(2, "stats flips=%llu errs=%llu in %lums (%.1f fps)",
+                          stat_flips, stat_errs, el, stat_flips * 1000.0 / (double)el);
+                    stat_flips = 0; stat_errs = 0; stat_t0 = now_ms_local();
+                }
             }
             idx = (idx + 1) % POOL;
             usleep(frame_us);
