@@ -1,0 +1,97 @@
+#!/bin/bash
+# koxide-agent — 按 panel.conf 的 backend 启动对应后端的 presenter（serve/status/doctor）
+set -u
+CONF=/etc/koxide/panel.conf
+LOG=/var/log/koxide/agent.log
+mkdir -p /var/log/koxide
+export XDG_RUNTIME_DIR=/tmp/xdg
+
+conf_get() {
+    [ -r "$CONF" ] || return 1
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" | head -1 | sed "s/[[:space:]]*$//"
+}
+
+backend() { b=$(conf_get backend); [ -n "$b" ] && echo "$b" || echo wayland; }
+fps()     { f=$(conf_get capture_fps); [ -n "$f" ] && echo "$f" || echo 60; }
+
+log() { echo "[$(date "+%F %T")] $*" | tee -a "$LOG" >&2; }
+
+stop_all() {
+    pkill -9 -f kx-xvfb 2>/dev/null || true
+    pkill -9 -f kx-xorg 2>/dev/null || true
+    pkill -9 -f "Xorg :1" 2>/dev/null || true
+}
+
+cmd_serve() {
+    b=$(backend)
+    log "serving backend=$b fps=$(fps)"
+    while true; do
+        case "$b" in
+            wayland)
+                stop_all
+                systemctl start panel-display >/dev/null 2>&1 || true
+                systemctl start panel-present >/dev/null 2>&1 || true
+                log "wayland: panel-display + panel-present 由 systemd 管理"
+                sleep 3600
+                ;;
+            xvfb+pipe|xvfb)
+                systemctl stop panel-present >/dev/null 2>&1 || true
+                stop_all
+                log "starting kx-xvfb (pipe) on :99"
+                /opt/lab/shim/kx-xvfb --display :99 --fps "$(fps)" --log-level 2 >> "$LOG" 2>&1
+                log "kx-xvfb exited rc=$?"
+                sleep 2
+                ;;
+            xvfb+dma|dma)
+                systemctl stop panel-present >/dev/null 2>&1 || true
+                stop_all
+                log "starting kx-xvfb --dma on :99"
+                /opt/lab/shim/kx-xvfb --display :99 --fps "$(fps)" --dma --log-level 2 >> "$LOG" 2>&1
+                log "kx-xvfb(dma) exited rc=$?"
+                sleep 2
+                ;;
+            xorg+lease|xorg)
+                systemctl stop panel-present >/dev/null 2>&1 || true
+                stop_all
+                log "starting xorg+lease on :1"
+                /opt/lab/shim/kx-xorg --display :1 >> "$LOG" 2>&1
+                log "kx-xorg exited rc=$?"
+                sleep 2
+                ;;
+            *)
+                log "unknown backend: $b"
+                sleep 10
+                ;;
+        esac
+    done
+}
+
+cmd_status() {
+    echo "backend : $(backend)"
+    echo "fps     : $(fps)"
+    echo -n "agent   : "; pgrep -af "kx-|wl-present" | head -1 || echo "(none)"
+    /usr/local/bin/koxide-ctl status 2>/dev/null | sed "s/^/  /"
+}
+
+cmd_doctor() {
+    rc=0
+    check() { if eval "$2" >/dev/null 2>&1; then echo "OK   $1"; else echo "FAIL $1"; rc=1; fi; }
+    check "panel.conf"            "test -r $CONF"
+    check "config backend"        "test -n \"$(backend)\""
+    check "lease socket"          "test -S /opt/panel/lease.sock"
+    check "koxide-ctl status"     "/usr/local/bin/koxide-ctl status"
+    b=$(backend)
+    case "$b" in
+        wayland)      check "sway socket"   "test -S /tmp/xdg/wayland-1" ; check "chromium" "pgrep -f chromium";;
+        xvfb*|xorg*)  check "X :99 or :1"   "test -e /tmp/.X11-unix/X99 -o -e /tmp/.X11-unix/X1" ; check "chromium" "pgrep -f chromium";;
+    esac
+    check "drm card1"            "test -e /dev/dri/card1"
+    return $rc
+}
+
+case "${1:-status}" in
+    serve)  cmd_serve ;;
+    status) cmd_status ;;
+    doctor) cmd_doctor ;;
+    *) echo "usage: koxide-agent serve|status|doctor"; exit 2 ;;
+esac

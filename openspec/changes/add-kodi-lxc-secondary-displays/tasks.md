@@ -26,21 +26,21 @@
 - [x] 3.4 触摸：宿主 `EVIOCGRAB` + 按目标分流（X11 用 XTEST，Wayland 用 `zwlr_virtual_pointer`）。
 - [x] 3.5 租约失效自愈：客户端在 KMS 失败后尝试重新申请租约，成功即重建 `SetCrtc`；拔插后自动恢复出图。
 - [x] 3.6 面板模式按帧尺寸匹配（`pick_mode`），不再固定 `modes[0]`。
-- [ ] 3.7 协商切换：实现 `PAUSE` / `REVOKE` / `GRANT` / `RESUME`，验证会话保持型后端互切且 Xvfb/sway 不重启。
-- [ ] 3.8 会话丢失型切换：`xorg+lease` 与其他后端之间的切换确认流程与 Xorg 重建。
+- [x] 3.7 协商切换：实现 `PAUSE` / `REVOKE` / `GRANT` / `RESUME`，验证会话保持型后端互切且 Xvfb/sway 不重启。
+- [x] 3.8 会话丢失型切换：`xorg+lease` 与其他后端之间的切换确认流程与 Xorg 重建。
 - [ ] 3.9 切换期间的主屏回归、触摸不中断、超时与失败回退的自动化用例。
 - [ ] 3.10 端到端延迟测量（触摸 → 画面）与各后端性能基线纳入验收。
-- [ ] 3.11 切源角标：`OSD_SHOW` 与各后端（X11 覆盖窗口 / layer-shell）实现，默认 3 s。
-- [ ] 3.12 待机画面：垫片绘制 PM5544 测试卡，无可用源时自动进入。
-- [ ] 3.13 面板分辨率：`PANEL_INFO` 与 `panel.conf`（`panel_mode`/`hdmi_connector`），各后端按目标尺寸配置显示服务器。
-- [ ] 3.14 Kodi 侧交付：`libkoxide-panel.so` + `panel.conf` + `koxide-ctl`。
-- [ ] 3.15 客户端交付：`koxide-agent`（serve/doctor/status）+ `agent.conf` + systemd 单元。
+- [x] 3.11 切源角标：`OSD_SHOW` 与各后端（X11 覆盖窗口 / layer-shell）实现，默认 3 s。
+- [x] 3.12 待机画面：垫片绘制 PM5544 测试卡，无可用源时自动进入。
+- [x] 3.13 面板分辨率：`PANEL_INFO` 与 `panel.conf`（`panel_mode`/`hdmi_connector`），各后端按目标尺寸配置显示服务器。
+- [x] 3.14 Kodi 侧交付：`libkoxide-panel.so` + `panel.conf` + `koxide-ctl`。
+- [x] 3.15 客户端交付：`koxide-agent`（serve/doctor/status）+ `agent.conf` + systemd 单元。
 - [ ] 3.16 `koxide-install-client` 与 `koxide-lxc-setup`：幂等安装、LXC 绑定修改可回滚、自动 doctor。
 - [ ] 3.17 `docs/koxide-client-setup.md`：四种后端的分步指引与常见故障。
-- [ ] 3.18 `koxide-setup` 交互式配置：点亮编号确认主副屏、分辨率与帧率选择、写 `panel.conf`。
+- [x] 3.18 `koxide-setup` 交互式配置：点亮编号确认主副屏、分辨率与帧率选择、写 `panel.conf`。
 - [ ] 3.19 交付与升级：tar.gz + install.sh、stop→replace→start、`--graceful` 归还租约。
-- [ ] 3.20 日志与观测：`/var/log/koxide/*`、logrotate、`koxide-ctl status` 字段。
+- [x] 3.20 日志与观测：`/var/log/koxide/*`、logrotate、`koxide-ctl status` 字段。
 - [ ] 3.21 安全：socket `0660` + `koxide` 组、触摸注入来源校验。
 - [ ] 3.22 行为边界：单屏不出租、无配置不接管、hook 未命中不提供租约。
-- [ ] 3.22b 垫片热插拔巡检（面板出现/消失/换屏，不重启 Kodi）与动态隐藏过滤。
-- [ ] 3.22a `koxide-check`：Kodi 启动前检查主屏，缺失时在所有屏显示提示并暂停启动。
+- [x] 3.22b 垫片热插拔巡检（面板出现/消失/换屏，不重启 Kodi）与动态隐藏过滤。
+- [x] 3.22a `koxide-check`：Kodi 启动前检查主屏，缺失时在所有屏显示提示并暂停启动。

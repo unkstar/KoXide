@@ -1,0 +1,12 @@
+[Unit]
+Description=KoXide panel agent (backend serve/status/doctor)
+After=network.target panel-display.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/koxide-agent serve
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

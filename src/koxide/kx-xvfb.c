@@ -227,9 +227,8 @@ int main(int argc, char **argv) {
         XShmGetImage(dpy, root, img, 0, 0, AllPlanes);
         for (int y = 0; y < (int)h; y++)
             memcpy(bufs[next].map + (size_t)y * bufs[next].pitch, img->data + (size_t)y * img->bytes_per_line, (size_t)w * 4);
-        if (!osd_drawn || now_ms() < osd_until) {
+        if (now_ms() < osd_until) {
             draw_osd(bufs[next].map, w, h, bufs[next].pitch, "INPUT: XVFB", 3);
-            osd_drawn = 0;
         }
         if (drmModePageFlip(li.drm_fd, li.crtc_id, bufs[next].fb, DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0) {
             frames++;
