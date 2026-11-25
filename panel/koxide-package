@@ -1,0 +1,41 @@
+#!/bin/bash
+# koxide-package — 打发布包：tar.gz（bin/lib/units/docs/install.sh/VERSION）
+# 用法：koxide-package --from /srv/koxide/build --version 0.9.0 [--out /srv/koxide/releases]
+set -u
+FROM=${KOXIDE_FROM:-/srv/koxide/build}
+VER=$(cat /srv/koxide/VERSION 2>/dev/null || echo 0.0.0)
+OUT=/srv/koxide/releases
+REPO=${KOXIDE_REPO:-/d/repo/KoXide}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --from) FROM=$2; shift 2;;
+    --version) VER=$2; shift 2;;
+    --out) OUT=$2; shift 2;;
+    --repo) REPO=$2; shift 2;;
+    *) echo "unknown arg: $1" >&2; exit 2;;
+  esac
+done
+mkdir -p "$OUT"
+NAME=koxide-$VER
+STAGE=$(mktemp -d)/$NAME
+mkdir -p "$STAGE"/{bin,lib,units,docs,etc}
+
+echo "== 收集二进制（来自 $FROM）"
+for f in wl-present kx-xvfb kx-xorg kx-xinject koxide-ctl koxide-setup koxide-check koxide-agent; do
+  if [ -e "$FROM/$f" ]; then install -m 0755 "$FROM/$f" "$STAGE/bin/$f"; else echo "  警告：缺少 $f"; fi
+done
+[ -e "$FROM/libkoxide-panel.so" ] && install -m 0644 "$FROM/libkoxide-panel.so" "$STAGE/lib/" || echo "  警告：缺少垫片"
+
+echo "== 收集脚本/单元/文档"
+for s in panel-display.sh panel-present.sh panel-xvfb-run.sh panel-xinject-run.sh; do
+  [ -e "$REPO/panel/$s" ] && install -m 0755 "$REPO/panel/$s" "$STAGE/bin/$s"
+done
+[ -e "$REPO/panel/install.sh" ] && install -m 0755 "$REPO/panel/install.sh" "$STAGE/install.sh"
+for u in "$REPO"/panel/*.service; do [ -e "$u" ] && install -m 0644 "$u" "$STAGE/units/"; done
+[ -e "$REPO/docs/koxide-client-setup.md" ] && install -m 0644 "$REPO/docs/koxide-client-setup.md" "$STAGE/docs/"
+[ -e /srv/koxide/panel/panel.conf ] && install -m 0644 /srv/koxide/panel/panel.conf "$STAGE/etc/panel.conf.example" || true
+echo "$VER" > "$STAGE/VERSION"
+
+echo "== 打包"
+cd "$(dirname "$STAGE")" && tar czf "$OUT/$NAME.tar.gz" "$NAME" && sha256sum "$OUT/$NAME.tar.gz" > "$OUT/$NAME.tar.gz.sha256"
+ls -l "$OUT/$NAME.tar.gz" "$OUT/$NAME.tar.gz.sha256"
