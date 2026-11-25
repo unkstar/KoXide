@@ -267,10 +267,11 @@ static void *render_thread(void *arg) {
     (void)arg;
     size_t fsz = (size_t)g_w * g_h * 4;
     const char *pipe_path = "/opt/panel/frame.pipe";
+    int fd = -1;
     int standby = 0;
     for (;;) {
         if (!render_on) break;
-        int fd = open(pipe_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) fd = open(pipe_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
             if (g_lease_active) standby = 0;
             else if (!standby) { draw_standby(); standby = 1; }
@@ -287,6 +288,7 @@ static void *render_thread(void *arg) {
             continue;
         }
         if (pr < 0) { usleep(100000); continue; }
+        if (pf.revents & (POLLHUP | POLLERR)) { close(fd); fd = -1; continue; }
         if (g_lease_active) {
             char tmp[8192];
             while (read(fd, tmp, sizeof(tmp)) > 0) { }
@@ -310,6 +312,7 @@ static void *render_thread(void *arg) {
             standby = 0;
         }
     }
+    if (fd >= 0) close(fd);
     return NULL;
 }
 
