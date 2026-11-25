@@ -247,9 +247,9 @@ int main(int argc, char **argv) {
     if (!manager || !output) { fprintf(stderr, "missing manager/output\n"); return 1; }
     osd_init(wl, output);
 
+    int s = kx_hello();
     for (;;) {
-        int s = kx_hello();
-        if (s < 0) { sleep(1); continue; }
+        if (s < 0) { s = kx_hello(); if (s < 0) { sleep(1); continue; } }
         uint32_t conn = 0, crtc = 0; drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
         int drmfd = kx_lease(s, &conn, &crtc, &mode);
         if (drmfd < 0) { usleep(500000); continue; }  /* 保持连接，等待租约（NACK 后仍保持注册） */

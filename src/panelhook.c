@@ -725,6 +725,14 @@ static void *lease_server(void *arg) {
                 int i = agent_add(c, name);
                 if (i < 0) { close(c); continue; }
                 shim_log("agent registered: %s", name);
+
+                for (int k = 0; k < MAX_AGENTS; k++) {
+                    if (k == i || !g_agents[k].used || k == g_holder) continue;
+                    if (strcmp(g_agents[k].name, name) == 0) {
+                        shim_log("dedupe: drop %s idx=%d", name, k);
+                        agent_drop(k);
+                    }
+                }
                 handle_msg(i, type, req, pl, len);
             } else if (type == KXP_CTL_REVOKE) {
                 force_revoke("ctl"); close(c);
