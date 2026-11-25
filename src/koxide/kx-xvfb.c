@@ -258,7 +258,11 @@ int main(int argc, char **argv) {
     unsigned long long frames = 0;
     unsigned long t0 = now_ms();
     for (;;) {
-        if (kx_poll(s)) { kxlog(1, "lease revoked"); break; }
+        if (kx_poll(s)) {
+            kxlog(1, "lease revoked (保持连接，回待命)");
+            close(li.drm_fd); li.drm_fd = -1;
+            goto retry_lease;
+        }
         int next = 1 - cur;
         memcpy(bufs[next].map, bufs[cur].map, (size_t)bufs[cur].pitch * h);
         if (no_shm) {
@@ -276,7 +280,11 @@ int main(int argc, char **argv) {
         if (drmModePageFlip(li.drm_fd, li.crtc_id, bufs[next].fb, DRM_MODE_PAGE_FLIP_EVENT, NULL) == 0) {
             frames++;
             int wr = wait_flip(li.drm_fd, s, 200);
-            if (wr == -1) { kxlog(1, "revoked during flip"); break; }
+            if (wr == -1) {
+                kxlog(1, "revoked during flip (保持连接，回待命)");
+                close(li.drm_fd); li.drm_fd = -1;
+                goto retry_lease;
+            }
             cur = next;
         } else {
             /* PageFlip 在租约 fd 上可能不被支持：退化为 SetCrtc 刷新 */
