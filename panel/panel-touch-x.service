@@ -1,0 +1,13 @@
+[Unit]
+Description=Panel touch injector (evdev bridge -> XTest on :99)
+After=panel-xvfb.service
+
+[Service]
+Type=simple
+PrivateTmp=no
+ExecStart=/usr/local/bin/kx-xinject :99 9500
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
