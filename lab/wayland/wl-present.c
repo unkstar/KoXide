@@ -221,10 +221,15 @@ int main(int argc, char **argv) {
                     printf("SetCrtc ok fb=%u\n", fb);
                 } else printf("SetCrtc failed rc=%d errno=%d\n", krc, errno);
             } else {
-                krc = drmModePageFlip(drmfd, crtc, fb, 0, NULL);
+                for (int t = 0; t < 4; t++) {
+                    krc = drmModePageFlip(drmfd, crtc, fb, 0, NULL);
+                    if (krc == 0 || errno != EBUSY) break;
+                    usleep(2000);
+                }
                 if (krc == 0) g_frame_seq++;
-                else printf("PageFlip failed rc=%d errno=%d\n", krc, errno);
+                else if (errno != EBUSY) printf("PageFlip failed rc=%d errno=%d\n", krc, errno);
             }
+            if (krc != 0 && errno == EBUSY) { idx = (idx + 1) % POOL; usleep(frame_us); continue; }
             if (krc != 0) {
                 printf("lease lost, re-acquiring\n");
                 for (int k = 0; k < POOL; k++) { slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
