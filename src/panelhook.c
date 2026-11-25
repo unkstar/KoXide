@@ -473,6 +473,16 @@ static int agent_index(const char *name) {
     return -1;
 }
 
+static void agent_drop_by_name(const char *name, int keep) {
+    for (int i = 0; i < MAX_AGENTS; i++) {
+        if (!g_agents[i].used || i == keep) continue;
+        if (strcmp(g_agents[i].name, name) != 0) continue;
+        shim_log("dedupe agent %s (replacing old connection)", name);
+        if (g_holder == i) { g_lease_active = 0; g_holder = -1; reclaim_crtc(); }
+        agent_drop(i);
+    }
+}
+
 static int agent_add(int fd, const char *name) {
     for (int i = 0; i < MAX_AGENTS; i++) {
         if (!g_agents[i].used) {
@@ -684,6 +694,9 @@ static void *lease_server(void *arg) {
                     continue;
                 }
                 memcpy(g_preferred, want, l); g_preferred[l] = 0;
+                { int ti = agent_index(want);
+                  if (ti >= 0) { kxp_send(g_agents[ti].fd, KXP_RESUME, 0, NULL, 0, -1);
+                                 shim_log("send RESUME to %s", want); } }
                 shim_log("ctl switch -> %s", g_preferred);
                 if (g_lease_active && g_holder >= 0 && strcmp(g_agents[g_holder].name, g_preferred) != 0) force_revoke("switch");
                 struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;
