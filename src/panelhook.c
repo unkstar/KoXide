@@ -427,7 +427,7 @@ static void *render_thread(void *arg) {
 
 /* ---- DRM lease 服务：二进制协议 v1，多 agent 注册 + 切换 ---- */
 #define MAX_AGENTS 8
-struct agent { int fd; char name[32]; int used; };
+struct agent { int fd; char name[32]; int used; int reg; };
 static struct agent g_agents[MAX_AGENTS];
 static int g_holder = -1;
 static char g_preferred[32];
@@ -471,7 +471,7 @@ static int agent_index(const char *name) {
 static int agent_add(int fd, const char *name) {
     for (int i = 0; i < MAX_AGENTS; i++) {
         if (!g_agents[i].used) {
-            g_agents[i].fd = fd; g_agents[i].used = 1;
+            g_agents[i].fd = fd; g_agents[i].used = 1; g_agents[i].reg = 0;
             snprintf(g_agents[i].name, sizeof(g_agents[i].name), "%s", name);
             return i;
         }
@@ -632,41 +632,39 @@ static void *lease_server(void *arg) {
             uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
             int n = kxp_recv(g_agents[i].fd, &type, &req, pl, &len, NULL);
             if (n == 0) { shim_log("agent %s gone", g_agents[i].name); if (g_holder == i) { g_lease_active = 0; reclaim_crtc(); } agent_drop(i); }
-            else if (n > 0) handle_msg(i, type, req, pl, len);
+            else if (n > 0) {
+                if (!g_agents[i].reg) {
+                    if (type == KXP_HELLO) {
+                        struct kxp_hello *hi = (void *)pl;
+                        size_t l = hi->name_len < sizeof(g_agents[i].name) - 1 ? hi->name_len : sizeof(g_agents[i].name) - 1;
+                        memcpy(g_agents[i].name, hi->name, l); g_agents[i].name[l] = 0;
+                        g_agents[i].reg = 1;
+                        shim_log("agent registered: %s", g_agents[i].name);
+                        handle_msg(i, type, req, pl, len);
+                    } else if (type == KXP_CTL_REVOKE) { force_revoke("ctl"); agent_drop(i); }
+                    else if (type == KXP_CTL_SWITCH) {
+                        struct kxp_ctl_switch *sw = (void *)pl;
+                        size_t l = sw->name_len < sizeof(g_preferred) - 1 ? sw->name_len : sizeof(g_preferred) - 1;
+                        memcpy(g_preferred, sw->name, l); g_preferred[l] = 0;
+                        shim_log("ctl switch -> %s", g_preferred);
+                        if (g_lease_active && g_holder >= 0 && strcmp(g_agents[g_holder].name, g_preferred) != 0) force_revoke("switch");
+                        struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;
+                        kxp_send(g_agents[i].fd, KXP_ACK, req, &a, sizeof(a), -1);
+                        agent_drop(i);
+                    } else if (type == KXP_CTL_STATUS) { send_status(g_agents[i].fd, req); agent_drop(i); }
+                    else agent_drop(i);
+                } else handle_msg(i, type, req, pl, len);
+            }
         }
         if (pf[0].revents & POLLIN) {
-            int c = accept(srv, NULL, NULL);
-            if (c < 0) continue;
-            struct timeval tv; tv.tv_sec = 0; tv.tv_usec = 100000;
-            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            uint8_t type = 0; uint32_t req = 0; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
-            int n = -1;
-            for (int t = 0; t < 20 && n < 0; t++) { n = kxp_recv(c, &type, &req, pl, &len, NULL); if (n < 0) usleep(10000); }
-            if (n <= 0) { close(c); continue; }
-            if (type == KXP_HELLO) {
-                struct kxp_hello *hi = (void *)pl;
-                char name[32]; size_t l = hi->name_len < sizeof(name) - 1 ? hi->name_len : sizeof(name) - 1;
-                memcpy(name, hi->name, l); name[l] = 0;
-                int i = agent_add(c, name);
-                if (i < 0) { close(c); continue; }
-                shim_log("agent registered: %s", name);
-                handle_msg(i, type, req, pl, len);
-            } else if (type == KXP_CTL_REVOKE) {
-                force_revoke("ctl"); close(c);
-            } else if (type == KXP_CTL_SWITCH) {
-                struct kxp_ctl_switch *sw = (void *)pl;
-                size_t l = sw->name_len < sizeof(g_preferred) - 1 ? sw->name_len : sizeof(g_preferred) - 1;
-                memcpy(g_preferred, sw->name, l); g_preferred[l] = 0;
-                shim_log("ctl switch -> %s", g_preferred);
-                if (g_lease_active && g_holder >= 0 && strcmp(g_agents[g_holder].name, g_preferred) != 0) force_revoke("switch");
-                struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;
-                kxp_send(c, KXP_ACK, req, &a, sizeof(a), -1);
-                close(c);
-            } else if (type == KXP_CTL_STATUS) {
-                send_status(c, req); close(c);
-            } else {
-                close(c);
+            for (int drain = 0; drain < 16; drain++) {
+                int c = accept(srv, NULL, NULL);
+                if (c < 0) break;
+                struct timeval tv; tv.tv_sec = 0; tv.tv_usec = 100000;
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                int ai = agent_add(c, "");
+                if (ai < 0) { close(c); break; }
             }
         }
     }
