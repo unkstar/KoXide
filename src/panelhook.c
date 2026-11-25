@@ -673,8 +673,17 @@ static void *lease_server(void *arg) {
                 force_revoke("ctl"); close(c);
             } else if (type == KXP_CTL_SWITCH) {
                 struct kxp_ctl_switch *sw = (void *)pl;
-                size_t l = sw->name_len < sizeof(g_preferred) - 1 ? sw->name_len : sizeof(g_preferred) - 1;
-                memcpy(g_preferred, sw->name, l); g_preferred[l] = 0;
+                char want[32];
+                size_t l = sw->name_len < sizeof(want) - 1 ? sw->name_len : sizeof(want) - 1;
+                memcpy(want, sw->name, l); want[l] = 0;
+                if (agent_index(want) < 0) {
+                    shim_log("unknown agent, switch rejected: %s", want);
+                    struct kxp_ack na; memset(&na, 0, sizeof(na)); na.req_id = req; na.status = KXP_INTERNAL;
+                    kxp_send(c, KXP_ACK, req, &na, sizeof(na), -1);
+                    close(c);
+                    continue;
+                }
+                memcpy(g_preferred, want, l); g_preferred[l] = 0;
                 shim_log("ctl switch -> %s", g_preferred);
                 if (g_lease_active && g_holder >= 0 && strcmp(g_agents[g_holder].name, g_preferred) != 0) force_revoke("switch");
                 struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;

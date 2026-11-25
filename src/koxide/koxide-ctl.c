@@ -36,8 +36,17 @@ int main(int argc, char **argv) {
         if (n > sizeof(sw.name) - 1) n = sizeof(sw.name) - 1;
         memcpy(sw.name, argv[2], n); sw.name_len = (uint8_t)n;
         if (kxp_send(s, KXP_CTL_SWITCH, 1, &sw, sizeof(sw), -1)) { perror("send"); return 2; }
+        {
+            uint8_t t2 = 0; uint32_t r2 = 0; uint8_t p2[KXP_MAX_PAYLOAD]; uint32_t l2 = sizeof(p2);
+            struct pollfd pf2 = { s, POLLIN, 0 };
+            if (poll(&pf2, 1, 2000) > 0 && kxp_recv(s, &t2, &r2, p2, &l2, NULL) == 1 && t2 == KXP_ACK) {
+                struct kxp_ack *a2 = (void *)p2;
+                if (a2->status != KXP_OK) { fprintf(stderr, "switch rejected -> %s\n", argv[2]); rc = 1; goto done_sw; }
+            }
+        }
         printf("switch requested -> %s\n", argv[2]);
         rc = 0;
+done_sw:;
     } else if (!strcmp(cmd, "revoke")) {
         if (kxp_send(s, KXP_CTL_REVOKE, 1, NULL, 0, -1)) { perror("send"); return 2; }
         printf("revoke requested\n");

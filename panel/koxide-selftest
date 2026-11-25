@@ -29,6 +29,11 @@ for a in $list; do
   if [ "$h" = "$a" ]; then ok "切换到 $a（holder=$h）"; else bad "切换到 $a 失败（holder=$h）"; fi
 done
 
+before=$(holder)
+if $CTL switch no-such-agent >/dev/null 2>&1; then bad "不存在的目标被错误接受"; else ok "不存在的目标被拒绝（rc!=0）"; fi
+sleep 1
+[ "$(holder)" = "$before" ] && ok "拒绝后持有者不变（$before）" || bad "拒绝后持有者被改变"
+
 if [ -n "$orig" ]; then
   $CTL switch "$orig" >/dev/null 2>&1; sleep 4
   [ "$(holder)" = "$orig" ] && ok "切回 $orig" || bad "切回 $orig 失败（holder=$(holder)）"
