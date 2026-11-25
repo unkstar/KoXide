@@ -23,6 +23,7 @@
 #include <poll.h>
 #include <ctype.h>
 #include <math.h>
+#include <zlib.h>
 #include "control_proto.h"
 
 static drmModeResPtr (*real_getresources)(int);
@@ -105,6 +106,59 @@ static void put_px(int x, int y, unsigned char r, unsigned char g, unsigned char
     p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
 }
 
+
+/* ---- PM5544 位图（4K，gz 压缩，随工程发布） ---- */
+static unsigned char *g_pm_rgb = NULL;
+static int g_pm_w = 0, g_pm_h = 0;
+
+static void load_pm5544(void) {
+    if (g_pm_rgb) return;
+    const char *paths[] = {
+        "/usr/share/koxide/pm5544_4k.rgb.gz",
+        "/opt/panel/pm5544_4k.rgb.gz",
+        NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        gzFile f = gzopen(paths[i], "rb");
+        if (!f) continue;
+        size_t need = 3840u * 2880u * 3u;
+        unsigned char *buf = (unsigned char *)malloc(need);
+        if (!buf) { gzclose(f); return; }
+        int n = gzread(f, buf, (unsigned)need);
+        gzclose(f);
+        if (n == (int)need) { g_pm_rgb = buf; g_pm_w = 3840; g_pm_h = 2880; return; }
+        free(buf);
+    }
+}
+
+/* scale-to-fit + 黑边 */
+static void blit_pm5544(unsigned char *fb, int W, int H) {
+    if (!g_pm_rgb) return;
+    double sx = (double)W / g_pm_w, sy = (double)H / g_pm_h;
+    double s = sx < sy ? sx : sy;
+    int dw = (int)(g_pm_w * s), dh = (int)(g_pm_h * s);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    int ox = (W - dw) / 2, oy = (H - dh) / 2;
+    for (int y = 0; y < H; y++) {
+        unsigned char *row = fb + (size_t)y * g_pitch;
+        memset(row, 0, (size_t)W * 4);
+    }
+    for (int y = 0; y < dh; y++) {
+        int syi = (int)(y / s);
+        if (syi >= g_pm_h) syi = g_pm_h - 1;
+        const unsigned char *src = g_pm_rgb + (size_t)syi * g_pm_w * 3;
+        unsigned char *row = fb + (size_t)(oy + y) * g_pitch;
+        for (int x = 0; x < dw; x++) {
+            int sxi = (int)(x / s);
+            if (sxi >= g_pm_w) sxi = g_pm_w - 1;
+            const unsigned char *sp = src + (size_t)sxi * 3;
+            unsigned char *px = row + (size_t)(ox + x) * 4;
+            px[0] = sp[2]; px[1] = sp[1]; px[2] = sp[0]; px[3] = 255;
+        }
+    }
+}
+
 /* ---- 5x7 位图字体（仅 ASCII 大写/数字/少量符号） ---- */
 static const unsigned char g_font[][7] = {
 /* space */ {0,0,0,0,0,0,0},
@@ -168,6 +222,18 @@ static void draw_text(int x0, int y0, int scale, const char *text, unsigned char
 
 /* ---- PM5544 待机画面 ---- */
 static void draw_standby(void) {
+    load_pm5544();
+    if (g_pm_rgb) {
+        unsigned char *buf = g_maps[1 - g_front];
+        if (buf) {
+            blit_pm5544(buf, (int)g_w, (int)g_h);
+            int scale = (int)g_h / 400; if (scale < 2) scale = 2;
+            draw_text(((int)g_w - 14 * 6 * scale) / 2, (int)g_h - 12 * scale, scale, "INPUT: STANDBY", 255, 255, 255);
+            if (drmModePageFlip(g_master_fd, g_crtc_id, g_fbids[1 - g_front], 0, NULL) == 0)
+                g_front = 1 - g_front;
+            return;
+        }
+    }
     int back = 1 - g_front;
     unsigned char *fb = g_maps[back];
     if (!fb) return;
