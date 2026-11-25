@@ -20,10 +20,10 @@ struct kx_lease_info {
 
 static int kx_connect(const char *name) {
     int s = socket(AF_UNIX, SOCK_SEQPACKET, 0);
-    if (s < 0) return -1;
+    if (s < 0) { if (getenv("KX_VERBOSE")) fprintf(stderr, "socket errno=%d\n", errno); return -1; }
     struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;
     strncpy(sa.sun_path, KXP_SOCK_PATH, sizeof(sa.sun_path) - 1);
-    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) { close(s); return -1; }
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) { int e = errno; if (getenv("KX_VERBOSE")) fprintf(stderr, "connect %s errno=%d\n", sa.sun_path, e); errno = e; close(s); return -1; }
     struct kxp_hello hi; memset(&hi, 0, sizeof(hi));
     hi.min_ver = KXP_VERSION; hi.max_ver = KXP_VERSION;
     hi.caps = KXP_CAP_SESSION_PRESERVING;
