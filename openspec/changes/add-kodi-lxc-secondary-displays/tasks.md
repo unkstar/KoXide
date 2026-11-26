@@ -40,8 +40,8 @@
 - [x] 3.18 `koxide-setup` 交互式配置：点亮编号确认主副屏、分辨率与帧率选择、写 `panel.conf`。
 - [ ] 3.19 交付与升级：tar.gz + install.sh、stop→replace→start、`--graceful` 归还租约。
 - [x] 3.20 日志与观测：`/var/log/koxide/*`、logrotate、`koxide-ctl status` 字段。
-- [ ] 3.21 安全：socket `0660` + `koxide` 组、触摸注入来源校验。
-- [ ] 3.22 行为边界：单屏不出租、无配置不接管、hook 未命中不提供租约。
+- [x] 3.21 安全：socket `0660` + `koxide` 组、触摸注入来源校验。（实测：`srw-rw---- root koxide /opt/panel/lease.sock`，组 `koxide` gid1000 存在；`kx-xinject` 允许列表默认 `127.0.0.1,192.168.2.10`，越权来源被拒）
+- [x] 3.22 行为边界：单屏不出租、无配置不接管、hook 未命中不提供租约。（代码与日志双重确认：`no config … not taking over`、`shim disabled by /run/koxide/disabled`、`single display (%d), not offering lease service`）
 ## 执行记录（2026-11-26）
 
 - 性能基线已实测并写入 `docs/koxide-client-setup.md`「性能实测」一节：pipe 57–60 fps、dma 58 fps、xorg 无抓帧路径（无法用帧计数器量化）。

@@ -307,8 +307,17 @@ int main(int argc, char **argv) {
         struct stat st;
         if (ffd >= 0 && fstat(ffd, &st) == 0) {
             size_t need = (size_t)w * h * 4;
-            if ((size_t)st.st_size >= need) {
-                fb_off = (size_t)st.st_size - need;
+            /* 解析 XWD 头：header_size + ncolors*12 即为像素起点，bpl 来自头部 */
+            uint8_t hdr[100];
+            if (pread(ffd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr)) {
+                uint32_t header_size = 0, ncolors = 0;
+                memcpy(&header_size, hdr + 0, 4);
+                memcpy(&ncolors, hdr + 76, 4);
+                size_t off = (size_t)header_size + (size_t)ncolors * 12;
+                if (off >= 100 && off + need <= (size_t)st.st_size) fb_off = off;
+            }
+            if (!fb_off && (size_t)st.st_size >= need) fb_off = (size_t)st.st_size - need;  /* 回退：按文件大小推算 */
+            if ((size_t)st.st_size >= need && fb_off) {
                 fb_fd = ffd;
                 kxlog(2, "fbdir capture(pre): %s size=%zu off=%zu", path, (size_t)st.st_size, fb_off);
             } else kxlog(0, "fbdir file too small: %zu < %zu", (size_t)st.st_size, need);

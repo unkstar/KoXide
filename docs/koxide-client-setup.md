@@ -223,6 +223,19 @@ koxide-agent status          # backend / fps / 当前 presenter / 租约
 - `glxgears` 在 `:1` 上显示 7760–7890 FPS（软件渲染、不受 vsync 限制），只能说明客户端不被节流，不能代表上屏帧率。
 - 结论：xorg 后端的可见刷新率上界是**面板刷新率（60Hz）**，实际取决于 Xorg 的提交与合成速度，目前只能用主观流畅度与 CPU 占用评估。
 
+### 运维与安全（已验证）
+
+| 项 | 实测 |
+|---|---|
+| 租约套接字权限 | `srw-rw---- root koxide /opt/panel/lease.sock`（0660），组 `koxide` gid 1000 |
+| 触摸注入来源 | `kx-xinject` 允许列表默认 `127.0.0.1,192.168.2.10`，其他来源拒绝 |
+| 触摸链路 | 停掉宿主桥后从 211 注入 `512 384 1`（raw 16384×9600），指针落到 `x:64 y:61`，与缩放公式一致 |
+| 无配置 | 无 `/etc/koxide/panel.conf` 时不接管（日志 `no config … not taking over`） |
+| 单屏 | 只有一个连接器时不出租（日志 `single display (N), not offering lease service`） |
+| 手动禁用 | 存在 `/run/koxide/disabled` 时不接管 |
+| 停止超时 | `panel-x-pipe` / `panel-x-dma` 增加 `TimeoutStopSec=5`，避免异常时 stop 卡住 |
+| 帧缓冲偏移 | 改为解析 XWD 头（`header_size + ncolors*12`，实测 3232），不再依赖"文件大小 − w×h×4"推算 |
+
 ### 开机自启（已验证）
 
 `panel-x-backend` 会对选中的单元执行 `enable --now`、对其余执行 `disable --now`。实测重启 211 后：只有 `panel-xvfb + panel-kiosk-x + panel-touch-x + panel-x-pipe` 自动启动，`panel-x-dma` / `panel-xorg-present` 保持 inactive；单元内的 `--fps 60 --fbdir /tmp/xvfbdir` 参数在重启后保留。
