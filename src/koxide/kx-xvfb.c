@@ -171,8 +171,9 @@ int main(int argc, char **argv) {
         kx_push_target = &li;
         int lr = kx_lease_req(s, &li);
         if (lr == 0) { kx_push_target = NULL; break; }
+        if (lr == -2) { kx_push_target = NULL; close(s); s = kx_connect(aname); if (s < 0) sleep(1); continue; }
         kxlog(2, "lease failed errno=%d (standby: 等 RESUME 再申请)", errno);
-        int wr = kx_wait_resume(s, -1);
+        int wr = kx_wait_resume(s, 30000);
         kx_push_target = NULL;
         if (wr == 2) break;                 /* 垫片已把租约推过来 */
         if (wr < 0) { close(s); s = kx_connect(aname); if (s < 0) sleep(1); }
@@ -352,7 +353,11 @@ int main(int argc, char **argv) {
             if (!got_dmg) { usleep(3000); continue; }
         }
         force_capture = 0;
-        if (fb_fd >= 0 && stage_buf) {
+        if (fb_fd >= 0 && stage_buf && use_dma && bufs[next].bo) {
+            size_t n_all = (size_t)h * w * 4;
+            if (pread(fb_fd, stage_buf, n_all, (off_t)fb_off) == (ssize_t)n_all)
+                gbm_bo_write(bufs[next].bo, stage_buf, n_all);
+        } else if (fb_fd >= 0 && stage_buf) {
             size_t rowbytes = (size_t)w * 4;
             if (dx0 == 0 && dx1 == w) {
                 size_t n = (size_t)(dy1 - dy0) * rowbytes;

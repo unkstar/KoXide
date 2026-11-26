@@ -208,3 +208,27 @@ koxide-agent status          # backend / fps / 当前 presenter / 租约
 | panel-xorg-present | kx-xorg（agent 名 xorg-lease） |
 
 三个 agent 同时在线时，Kodi 快捷键菜单会列出 wayland / xvfb-pipe / xorg-lease。
+## 性能实测（2026-11-26，211 容器，面板 2048×1536@60Hz）
+
+| 后端 | 稳态帧率 | 抓帧耗时 | 空闲 CPU | 备注 |
+|---|---|---|---|---|
+| xvfb+pipe | 57–60 fps | 1.0–3.2 ms | ≈14%（Xvfb+Chromium） | 静态页面时不抓帧 |
+| xvfb+dma | 58 fps | 3.4 ms | ≈12% | 需经 stage 中转，用 `gbm_bo_write` 写入 |
+| xorg+lease | 无法用帧计数器测量 | 无抓帧路径 | ≈45%（Chromium 主导） | 渲染直驱 CRTC |
+
+### 优化手段
+
+1. `Xvfb -fbdir /tmp/xvfbdir` 导出帧缓冲，`pread` 直读，绕开 `XShmGetImage` 的协议往返；
+2. `XDamage` 只取变化矩形，按行段局部 `pread`/写入，无变化时整帧跳过；
+3. 删除每帧一次的整屏 `memcpy`（`bufs[next] = bufs[cur]`）；
+4. 配速改为 `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` 绝对截止时间，消除 `usleep` 漂移。
+
+### 性能相关故障
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 加 `--fbdir` 后整个 211 卡死，`pct exec` 无响应 | 直接把 `pread` 写进 `gbm_bo_map` 的写合并内存 | 先读入可缓存 stage，再 `gbm_bo_write` 写入 BO；已回滚过一次并重写 |
+| XShm 路径启动即 SEGV | `XShmCreateImage` 失败后仍解引用 `img` | 逐级判空并回退 `XGetImage` |
+| Kodi 重启后 X presenter 永久待命、菜单里消失 | 待命等待无超时，垫片重启后的死连接不产生可识别错误 | `kx_wait_resume` 加 30 秒超时；`kx_lease_req` 发送失败返回 -2 触发重连 |
+| 切换后另一项从菜单消失数秒 | `wl-present` 让出租约后 `close(s)` | 保持控制连接，仅 `close(drmfd)` |
+

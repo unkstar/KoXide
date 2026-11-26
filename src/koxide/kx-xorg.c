@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
         int lr = kx_lease_req(s, &li);
         if (lr != 0) {
             /* 待命：阻塞等 RESUME 或推送来的租约 */
-            int wr = kx_wait_resume(s, -1);
+            int wr = kx_wait_resume(s, 30000);
             kx_push_target = NULL;
             if (wr == 2) { /* 已收到推送的 lease，li 已填好 */ }
             else { if (wr < 0) { close(s); s = -1; } continue; }

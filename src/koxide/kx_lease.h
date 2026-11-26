@@ -49,7 +49,7 @@ static int kx_connect(const char *name) {
 /* 请求租约：成功返回 0 并填充 li；被占用返回 -1（errno=EAGAIN） */
 static int kx_lease_req(int s, struct kx_lease_info *li) {
     struct kxp_lease_req lr; memset(&lr, 0, sizeof(lr));
-    if (kxp_send(s, KXP_LEASE_REQ, 2, &lr, sizeof(lr), -1)) return -1;
+    if (kxp_send(s, KXP_LEASE_REQ, 2, &lr, sizeof(lr), -1)) return -2;
     for (;;) {
         struct pollfd pf = { s, POLLIN, 0 };
         if (poll(&pf, 1, 3000) <= 0) return -1;
