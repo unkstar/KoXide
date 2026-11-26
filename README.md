@@ -1,6 +1,6 @@
 # KoXide
 
-在**完全不影响 Kodi 电视输出**的前提下，给同一台机器再接一块副屏，并让别的程序使用这块副屏。
+在**完全不影响 Kodi 电视输出**的前提下，给 PVE 宿主机再接一块副屏，并让别的程序使用这块副屏。
 
 Kodi 照常认为自己只有一个屏幕——电视；副屏被隐藏起来，由 KoXide 以 DRM 租约的形式分发给客户端：桌面、仪表盘、网页、监控页都能占用它，多个来源之间一键切换，电视上的播放全程不受打断。
 
@@ -59,56 +59,72 @@ KoXide 走的是**DRM 租约（DRM lease）**这条路：
 - 不提供远程桌面/串流，只处理**本机同一块物理屏**的归属切换；
 - 不保证任意 GPU 都可用——依赖内核 DRM lease 与 `i915` 上的验证结果。
 
----
+## 部署形态：PVE + LXC
 
-## 架构
+KoXide 面向的是 **Proxmox VE（PVE）上用 LXC 容器跑 Kodi** 的部署形态：
+
+- 物理 GPU 与两块显示输出（**电视** + **副屏**）都接在 **PVE 宿主机**上；
+- **Kodi 跑在容器 A**（本仓库默认 `200`），通过 `dev` 条目透传 GPU 的 `/dev/dri/cardN`；
+- **显示后端跑在容器 B**（默认 `212`；X 后端可用 `211`），透传同一个 `cardN` 与 `renderD128`；
+- 两个容器共享宿主目录（默认 `/srv/koxide/panel` → 容器内 `/opt/panel`），租约套接字与 `panel.conf` 都在这里；
+- 宿主机上不需要运行图形会话（不需要宿主 X/Wayland）。
 
 ```
-        ┌──────────────── LXC 200（Kodi 主机）────────────────┐
-        │  kodi.bin                                          │
-        │    └─ LD_PRELOAD libpanelhook50.so（垫片）          │
-        │         · 隐藏副屏连接器，只报告主屏                 │
-        │         · 租约服务 /opt/panel/lease.sock（0660）     │
-        │         · 待机画面 / OSD / 切换仲裁                   │
-        └───────────────┬────────────────────────────────────┘
-                        │ Unix socket（共享目录挂载）
-        ┌───────────────┴───────┐        ┌──────────────────────┐
-        │ LXC 211（X 后端）      │  或    │ LXC 212（Wayland）    │
-        │  Xvfb :99 / Xorg :1    │        │  sway + wl-present    │
-        │  kx-xvfb / kx-xorg     │        │                       │
-        └───────────────┬───────┘        └──────────┬───────────┘
-                        └──────────┬──────────────────┘
-                                   │ DRM lease（fd 传递）
-                            ┌──────┴───────┐
-                            │  副屏（面板）  │
-                            └──────────────┘
+┌───────────────────── PVE 宿主机（内核持有 DRM 资源）─────────────────────┐
+│  GPU（i915）── TV（主屏，Kodi 驱动）                                      │
+│        └────── 副屏（面板，由租约客户端驱动）                              │
+│                                                                        │
+│  /srv/koxide/panel ──► /opt/panel   两个容器共享：lease.sock、panel.conf   │
+│        ▲                              ▲                                │
+│        │ mp0                          │ mp0                            │
+│  ┌─────┴────────────┐        ┌────────┴─────────────────────┐          │
+│  │ LXC 200（Kodi）   │        │ LXC 212（Wayland）或 211（X） │          │
+│  │  kodi.bin         │        │  sway + wl-present            │          │
+│  │   └ LD_PRELOAD    │        │  或 Xvfb/Xorg + kx-xvfb/kx-xorg│         │
+│  │     垫片           │◄──────►│                               │          │
+│  │   · 隐藏副屏连接器  │ socket │   申请租约、接收 lease fd     │          │
+│  │   · 租约服务        │        │                               │          │
+│  │   · 待机画面/OSD    │        │                               │          │
+│  └─────┬────────────┘        └────────┬─────────────────────┘          │
+│        │ dev: /dev/dri/cardN           │ dev: cardN + renderD128        │
+└────────────────────────────────────────────────────────────────────────┘
 ```
-
-宿主侧还有一个触摸桥：读取面板触摸设备，转成 `x y state` 报文发到显示容器的 TCP 9500。
-
----
-
 ## 适用环境
 
-**硬件**
+**宿主机（PVE）**
 
-- 一台带两块输出的机器：一块主屏给 Kodi，一块副屏（本方案中的"面板"）；
-- 两条输出在同一个 DRM 设备上（本方案在 `i915` 上验证，副屏为 `HDMI-A-1`）；
-- 副屏支持触摸时可用触摸透传（非必需）。
+- PVE 8/9；本方案在 PVE 9 + 内核 `7.0.x` 上验证；
+- 内核支持 DRM lease（`DRM_IOCTL_MODE_CREATE_LEASE` 可用）；
+- **一块 GPU 同时接电视与副屏**，两条输出在同一个 DRM 设备上（实测 `i915`，副屏为 `HDMI-A-1`）；
+- 宿主机不需要运行 X/Wayland 会话；
+- 副屏带触摸时，宿主需要能访问 `/dev/input/eventX`（触摸桥用）。
 
-**系统**
+**容器（LXC，非 VM）**
 
-- PVE 宿主机（本方案在 PVE 9 内核 `7.0.x` 上验证）；
-- 内核开启 DRM lease（`DRM_IOCTL_MODE_CREATE_LEASE`）；
-- 容器内为 Debian 13 一类发行版，具备 `libdrm`、`libx11`、`libxext`、`libxdamage`、`libgbm`；
-- Kodi 容器需要能访问 `/dev/dri/cardN`（垫片在这里创建租约）。
+| 容器 | 作用 | 必需设备 | 备注 |
+|---|---|---|---|
+| 200 | Kodi + 垫片 | `/dev/dri/cardN` | 垫片在此创建 lease，`LD_PRELOAD` 生效 |
+| 211 | X 后端（pipe / dma / xorg 三选一） | `cardN` + `renderD128` | 用 `panel-x-backend` 切换 |
+| 212 | Wayland 后端（sway） | `cardN` + `renderD128` | |
 
-**容器**
+**共享与权限**
 
-- 至少两个 LXC：一个跑 Kodi（本仓库默认 200），一个跑显示后端（默认 212；X 后端可单独用 211）；
-- 容器之间通过宿主目录（默认 `/srv/koxide/panel` → 容器内 `/opt/panel`）共享 socket 与资源；
-- 显示容器需要透传 `/dev/dri/cardN`（Xorg/lease 与 dma-buf）与 `/dev/dri/renderD128`（GBM）。
+- 宿主目录 `/srv/koxide/panel` 挂到各容器 `/opt/panel`；
+- 必须是**同一份文件系统**（两侧 inode 相同），否则每个容器各有一个 socket，互相连不上；
+- socket 权限 `0660 root:koxide`，各容器内建同名 `koxide` 组（gid 一致）。
 
+**容器内依赖**
+
+- Debian 13 一类发行版；`libdrm`、`libx11`、`libxext`、`libxdamage`、`libgbm`；
+- `Xvfb`（≥ 21.1，支持 `-fbdir`）用于 pipe/dma 后端；`Xorg` 用于 xorg 后端；
+- Kodi 容器内需要能运行 Kodi 与垫片（`LD_PRELOAD`）。
+
+**不适用**
+
+- VM 或跨主机的部署：拿不到宿主 GPU 创建的 lease fd；
+- 只有一块屏幕的机器：没有副屏可接管；
+- 两块输出分属不同 GPU：lease 只能来自同一个 DRM 设备；
+- 希望 Kodi 自己继续使用副屏：本方案的前提就是让 Kodi 看不到副屏。
 ---
 
 ## 文档
