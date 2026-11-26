@@ -48,6 +48,8 @@
 - 3.10 的**性能基线**部分已具备数据；**触摸→画面端到端延迟**仍未测量，故保留未勾选。
 - 3.9 的自动化用例未建立；本轮只做了人工切换验证（含 `wayland ↔ xvfb-pipe`、`wayland ↔ xorg-lease` 双向）。
 - 3.21 / 3.22 未在本轮复核，保持未勾选。
+- xorg 帧率无法量化：Xorg 无帧率工具，租约路径上 `drm_vblank_event` tracepoint 计数为 0；已验证其可见刷新上界为面板 60Hz，写入文档。
+- 重启验证完成：211 重启后仅 `panel-xvfb/kiosk-x/touch-x/x-pipe` 自启，`x-dma`、`xorg-present` 保持 inactive，单元参数（`--fps 60 --fbdir`）保留；对应 P1-5/P1-6 已闭环。
 
 - [x] 3.22b 垫片热插拔巡检（面板出现/消失/换屏，不重启 Kodi）与动态隐藏过滤。
 - [x] 3.22a `koxide-check`：Kodi 启动前检查主屏，缺失时在所有屏显示提示并暂停启动。

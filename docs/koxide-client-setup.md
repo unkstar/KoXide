@@ -216,6 +216,17 @@ koxide-agent status          # backend / fps / 当前 presenter / 租约
 | xvfb+dma | 58 fps | 3.4 ms | ≈12% | 需经 stage 中转，用 `gbm_bo_write` 写入 |
 | xorg+lease | 无法用帧计数器测量 | 无抓帧路径 | ≈45%（Chromium 主导） | 渲染直驱 CRTC |
 
+### xorg 后端为何测不出帧率
+
+- Xorg 本身没有帧率计数器或统计输出（`-fakescreenfps` 只属于 Xvfb）；`-logverbose` 只增加模式设置日志，不含逐帧信息。
+- 内核 tracepoint `drm/drm_vblank_event*` 在租约路径上**不产生事件**（实测：xorg 持屏 + `xrefresh` 压测 5 秒，事件数 0），因此也无法从宿主侧统计。
+- `glxgears` 在 `:1` 上显示 7760–7890 FPS（软件渲染、不受 vsync 限制），只能说明客户端不被节流，不能代表上屏帧率。
+- 结论：xorg 后端的可见刷新率上界是**面板刷新率（60Hz）**，实际取决于 Xorg 的提交与合成速度，目前只能用主观流畅度与 CPU 占用评估。
+
+### 开机自启（已验证）
+
+`panel-x-backend` 会对选中的单元执行 `enable --now`、对其余执行 `disable --now`。实测重启 211 后：只有 `panel-xvfb + panel-kiosk-x + panel-touch-x + panel-x-pipe` 自动启动，`panel-x-dma` / `panel-xorg-present` 保持 inactive；单元内的 `--fps 60 --fbdir /tmp/xvfbdir` 参数在重启后保留。
+
 ### 优化手段
 
 1. `Xvfb -fbdir /tmp/xvfbdir` 导出帧缓冲，`pread` 直读，绕开 `XShmGetImage` 的协议往返；
