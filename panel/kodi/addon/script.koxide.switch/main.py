@@ -19,10 +19,11 @@ def log(msg):
 
 def ctl(*args):
     try:
-        return subprocess.run([CTL] + list(args), capture_output=True, text=True, timeout=10).stdout
+        r = subprocess.run([CTL] + list(args), capture_output=True, text=True, timeout=10)
+        return r.returncode, r.stdout, r.stderr.strip()
     except Exception as e:
         log("ctl failed: %r" % (e,))
-        return ""
+        return -1, "", str(e)
 
 
 def key_name(key):
@@ -70,34 +71,69 @@ def sync_keymap():
         return False
 
 
+def parse_agent_token(raw):
+    non_pres = "[non-preserving]" in raw
+    name = raw.replace("[non-preserving]", "").strip()
+    return name, non_pres
+
+
 def read_status():
-    out = ctl("status")
-    agents, holder = [], ""
+    rc, out, _err = ctl("status")
+    if rc != 0:
+        return [], "", set()
+    agents, holder, non_preserving = [], "", set()
     for line in out.splitlines():
         s = line.strip()
         if s.startswith("- "):
-            agents.append(s[2:].strip())
+            name, np = parse_agent_token(s[2:].strip())
+            if name:
+                agents.append(name)
+                if np:
+                    non_preserving.add(name)
         elif s.lower().startswith("holder"):
-            holder = s.split(":", 1)[1].strip() if ":" in s else ""
-    return agents, holder
+            val = s.split(":", 1)[1].strip() if ":" in s else ""
+            holder, np = parse_agent_token(val)
+            if holder and np:
+                non_preserving.add(holder)
+    return agents, holder, non_preserving
+
+
+def do_switch(target, holder, non_preserving):
+    rc, _out, err = ctl("switch", target)
+    if rc != 0:
+        msg = "切换失败: %s (%s)" % (target, err or "无响应")
+        log(msg)
+        xbmcgui.Dialog().notification("KoXide", msg, xbmcgui.NOTIFICATION_ERROR, 5000)
+        return False
+    xbmcgui.Dialog().notification("KoXide", "切换到 " + target, xbmcgui.NOTIFICATION_INFO, 3000)
+    return True
 
 
 def pick_source():
-    agents, holder = read_status()
-    log("agents=%r holder=%r" % (agents, holder))
+    agents, holder, non_preserving = read_status()
+    log("agents=%r holder=%r non_preserving=%r" % (agents, holder, list(non_preserving)))
     if not agents:
         xbmcgui.Dialog().ok("KoXide", "当前没有已注册的副屏源")
         return
-    labels = [a + ("  （当前）" if a == holder else "") for a in agents]
+    holder_will_lose = holder in non_preserving
+    labels = []
+    for a in agents:
+        suffix = []
+        if a == holder:
+            suffix.append("当前")
+        elif holder_will_lose:
+            suffix.append("将终止当前 X 会话")
+        if a in non_preserving:
+            suffix.append("非会话保持")
+        labels.append(a + (("  （" + "，".join(suffix) + "）") if suffix else ""))
     idx = xbmcgui.Dialog().select("副屏输入源", labels)
     if idx < 0:
         return
-    ctl("switch", agents[idx])
-    xbmcgui.Dialog().notification("KoXide", "切换到 " + agents[idx], xbmcgui.NOTIFICATION_INFO, 3000)
+    do_switch(agents[idx], holder, non_preserving)
 
 
 def cycle_source():
-    agents, holder = read_status()
+    agents, holder, non_preserving = read_status()
     if not agents:
         xbmcgui.Dialog().notification("KoXide", "没有可用的副屏源", xbmcgui.NOTIFICATION_WARNING, 3000)
         return
@@ -106,8 +142,7 @@ def cycle_source():
     else:
         nxt = agents[0]
     log("cycle: agents=%r holder=%r -> %r" % (agents, holder, nxt))
-    ctl("switch", nxt)
-    xbmcgui.Dialog().notification("KoXide", "切换到 " + nxt, xbmcgui.NOTIFICATION_INFO, 2000)
+    do_switch(nxt, holder, non_preserving)
 
 
 if __name__ == "__main__":

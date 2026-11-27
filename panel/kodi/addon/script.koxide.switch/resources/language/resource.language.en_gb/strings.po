@@ -1,0 +1,18 @@
+msgid ""
+msgstr ""
+"Language: en_GB\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgctxt "#32000"
+msgid "Hotkeys"
+msgstr ""
+
+msgctxt "#32001"
+msgid "Source menu hotkey"
+msgstr ""
+
+msgctxt "#32002"
+msgid "Cycle source hotkey"
+msgstr ""

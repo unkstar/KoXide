@@ -1,0 +1,18 @@
+msgid ""
+msgstr ""
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgctxt "#32000"
+msgid "Hotkeys"
+msgstr "快捷键"
+
+msgctxt "#32001"
+msgid "Source menu hotkey"
+msgstr "副屏源菜单快捷键"
+
+msgctxt "#32002"
+msgid "Cycle source hotkey"
+msgstr "轮转切换副屏快捷键"

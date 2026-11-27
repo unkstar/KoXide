@@ -3,6 +3,7 @@
   <global>
     <keyboard>
       <s mod="ctrl,alt">RunScript(script.koxide.switch)</s>
+      <z mod="ctrl,alt">RunScript(script.koxide.switch,cycle)</z>
     </keyboard>
   </global>
 </keymap>
