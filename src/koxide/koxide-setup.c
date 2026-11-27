@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <linux/magic.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <xf86drm.h>
@@ -360,11 +362,25 @@ static int cmd_ping(const char *conn_name, int num, int seconds) {
     return rc;
 }
 
+static int is_volatile_fs(const char *path) {
+    struct statfs sf;
+    if (statfs(path, &sf) != 0) return 0;
+    return (unsigned long)sf.f_type == (unsigned long)TMPFS_MAGIC ||
+           (unsigned long)sf.f_type == (unsigned long)RAMFS_MAGIC;
+}
+
 static int cmd_write(const char *sec, const char *main_p, const char *mode, int osd_ms, int fps) {
     const char *target = CONF_PATH;
     char resolved[256];
     int link_from_shared = 0;
-    if (realpath(CONF_PATH, resolved)) {
+    int shared_volatile = (access("/opt/panel", F_OK) == 0 && is_volatile_fs("/opt/panel"));
+    if (shared_volatile) {
+        fprintf(stderr, "WARN: /opt/panel 位于易失内存盘 (tmpfs/ramfs)，将直接写入持久化路径 %s\n", CONF_PATH);
+        mkdir("/etc/koxide", 0755);
+        struct stat lst;
+        if (lstat(CONF_PATH, &lst) == 0 && S_ISLNK(lst.st_mode)) unlink(CONF_PATH);
+        target = CONF_PATH;
+    } else if (realpath(CONF_PATH, resolved)) {
         target = resolved;
     } else if (access("/opt/panel", W_OK) == 0) {
         target = "/opt/panel/panel.conf";

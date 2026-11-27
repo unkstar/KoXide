@@ -85,8 +85,13 @@ ensure_ct_base() {
     pct exec "$ct" -- sh -c '
         getent group koxide >/dev/null || groupadd -g 1000 koxide 2>/dev/null || true
         mkdir -p /etc/koxide /var/log/koxide /usr/local/bin /usr/local/lib /etc/logrotate.d
-        if [ -d /opt/panel ] && [ ! -f /etc/koxide/panel.conf -o -L /etc/koxide/panel.conf ]; then
-            ln -sf /opt/panel/panel.conf /etc/koxide/panel.conf
+        if [ -d /opt/panel ]; then
+            fst=$(stat -f -c %T /opt/panel 2>/dev/null || echo unknown)
+            if [ "$fst" = "tmpfs" ] || [ "$fst" = "ramfs" ]; then
+                echo "WARN: LXC 内 /opt/panel 是易失文件系统 ($fst)，避免将 /etc/koxide/panel.conf 软链到内存盘" >&2
+            elif [ ! -f /etc/koxide/panel.conf -o -L /etc/koxide/panel.conf ]; then
+                ln -sf /opt/panel/panel.conf /etc/koxide/panel.conf
+            fi
         fi
     '
     if [ -r "$REPO/panel/koxide.logrotate" ]; then
@@ -434,11 +439,32 @@ cmd_doctor() {
 
     local pdir
     pdir=$(detect_host_panel_dir)
+    local host_fst
+    host_fst=$(stat -f -c %T "$pdir" 2>/dev/null || echo unknown)
+    if [ "$host_fst" = "tmpfs" ] || [ "$host_fst" = "ramfs" ]; then
+        bad "宿主共享目录 $pdir 位于易失内存盘 ($host_fst)，重启会丢失 panel.conf！请改为持久磁盘目录"
+    else
+        ok "宿主共享目录 $pdir 文件系统持久 ($host_fst)"
+    fi
     [ -S "$pdir/lease.sock" ] && ok "宿主共享目录 $pdir/lease.sock 存在" || bad "未找到 $pdir/lease.sock"
     local host_ino kodi_ino
     host_ino=$(stat -c "%d:%i" "$pdir/lease.sock" 2>/dev/null || echo "h")
     kodi_ino=$(pct exec "$kodi_ct" -- stat -c "%d:%i" /opt/panel/lease.sock 2>/dev/null || echo "k")
     [ "$host_ino" = "$kodi_ino" ] && ok "LXC $kodi_ct 与宿主 lease.sock inode 一致 ($host_ino)" || bad "LXC $kodi_ct 与宿主 /opt/panel 挂载不一致 ($host_ino vs $kodi_ino)"
+
+    local kodi_fst
+    kodi_fst=$(pct exec "$kodi_ct" -- stat -f -c %T /opt/panel 2>/dev/null || echo unknown)
+    if [ "$kodi_fst" = "tmpfs" ] || [ "$kodi_fst" = "ramfs" ]; then
+        bad "LXC $kodi_ct 内 /opt/panel 为易失内存盘 ($kodi_fst)，请移除 tmpfs 挂载"
+    else
+        ok "LXC $kodi_ct /opt/panel 持久挂载 ($kodi_fst)"
+    fi
+    if pct config "$kodi_ct" 2>/dev/null | grep -q '^mp[0-9]*:.*mp=/opt/panel' && \
+       pct config "$kodi_ct" 2>/dev/null | grep -q '^lxc\.mount\.entry:.*opt/panel'; then
+        bad "LXC $kodi_ct 存在重复挂载（mp 与 lxc.mount.entry 同时挂载 /opt/panel），后者会覆盖前者"
+    fi
+    pct exec "$kodi_ct" -- test -s /etc/koxide/panel.conf 2>/dev/null \
+        && ok "LXC $kodi_ct /etc/koxide/panel.conf 存在且非空" || bad "LXC $kodi_ct 缺少 /etc/koxide/panel.conf（或软链失效），Kodi 重启将退避到原生模式"
 
     local perm
     perm=$(stat -c "%a" "$pdir/lease.sock" 2>/dev/null || echo "?")
@@ -451,6 +477,10 @@ cmd_doctor() {
     for c in "${CTS[@]}"; do
         [ -n "$c" ] || continue
         pct status "$c" 2>/dev/null | grep -q running || { bad "LXC $c 未运行"; continue; }
+        if pct config "$c" 2>/dev/null | grep -q '^mp[0-9]*:.*mp=/opt/panel' && \
+           pct config "$c" 2>/dev/null | grep -q '^lxc\.mount\.entry:.*opt/panel'; then
+            bad "LXC $c 存在重复挂载（mp 与 lxc.mount.entry 同时挂载 /opt/panel）"
+        fi
         local dino
         dino=$(pct exec "$c" -- stat -c "%d:%i" /opt/panel/lease.sock 2>/dev/null || echo "d")
         [ "$host_ino" = "$dino" ] && ok "LXC $c 与宿主共享目录一致" || bad "LXC $c 与宿主共享目录不一致 ($host_ino vs $dino)"

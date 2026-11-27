@@ -158,6 +158,7 @@ koxide test                                 # 运行全链路自动化回归测�
 | 现象 | 排查与处理 |
 |---|---|
 | 任何连接或启动异常 | 先在宿主机执行 `koxide doctor` 与 `koxide status`，90% 的挂载/权限/服务问题会直接定位 |
+| 重启宿主机后 Kodi 跑到了副屏上、主屏黑屏 | 通常是共享目录 `/opt/panel` 被误挂在 `tmpfs` 内存盘上，重启后 `panel.conf` 丢失导致垫片退避；运行 `koxide doctor` 会直接标出 `tmpfs` 与重复挂载，改为磁盘持久目录（如 `/srv/koxide/panel`）并重新写入 `panel.conf` 即可 |
 | 源列表缺少某个后端 | 在对应显示容器查 `koxide-agent doctor` 及 `journalctl -u panel-present` / `panel-x-pipe` |
 | 切源后出现 `NO SIGNAL` 并自动回退 | 查看 `/var/log/koxide/panel.log` 中 `switch timeout` 记录，检查目标源是否卡死或未出首帧；修复后再次 `koxide switch <name>` 自动清除 `[invalid]` |
 | 副屏停在 PM5544 测试图 | 当前无活跃 holder，检查 `koxide status` 中 `agents` 列表并 `koxide switch <name>` |

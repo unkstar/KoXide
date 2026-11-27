@@ -27,7 +27,8 @@ cmd_doctor() {
             rc=1
         fi
     }
-    check "panel.conf" "test -r $CONF" "确认 /opt/panel 已挂载且存在 panel.conf"
+    check "panel.conf" "test -s $CONF" "确认 /opt/panel 已挂载且存在非空 panel.conf"
+    check "/opt/panel persistent" "t=\$(stat -f -c %T /opt/panel 2>/dev/null); [ \"\$t\" != tmpfs ] && [ \"\$t\" != ramfs ]" "/opt/panel 不应为 tmpfs/ramfs，重启将丢失 panel.conf"
     check "display.conf" "test -r $DCONF" "可在宿主机运行 koxide deploy display 生成 $DCONF"
     check "lease socket" "test -S /opt/panel/lease.sock" "确认共享目录 /opt/panel 与 Kodi 垫片已启动"
     check "koxide-ctl status" "/usr/local/bin/koxide-ctl status" "检查 lease.sock 权限（0660 koxide）与垫片日志"
