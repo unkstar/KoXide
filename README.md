@@ -1,148 +1,100 @@
 # KoXide
 
-在**完全不影响 Kodi 电视输出**的前提下，给 PVE 宿主机再接一块副屏，并让别的程序使用这块副屏。
+在**完全不影响 Kodi 电视输出**的前提下，给 PVE 宿主机再接一块副屏，并把副屏交给其他 LXC 容器自由驱动。
 
-Kodi 照常认为自己只有一个屏幕——电视；副屏被隐藏起来，由 KoXide 以 DRM 租约的形式分发给客户端：桌面、仪表盘、网页、监控页都能占用它，多个来源之间一键切换，电视上的播放全程不受打断。
-
-全过程**不修改 Kodi 源码**，也不需要重启 Kodi 或 X/Sway。
+Kodi 照常认为自己只有一个屏幕——电视；副屏被 `LD_PRELOAD` 垫片隐藏起来，通过内核 **DRM lease** 分发给任意显示后端（Wayland/sway、Xvfb、Xorg），多个显示源之间一键热切换，**电视播放与副屏触摸全程不中断**，且无需修改 Kodi 源码或重启 Kodi。
 
 ---
 
-## 为什么写这个
+## 核心特性
 
-Kodi 这类媒体中心启动时会把 DRM 资源都当成自己的：接上第二块屏，它要么按自己的策略去配置（扩展/镜像，电视的分辨率与刷新跟着变），要么在初始化时把副屏也一起接管。
-想在副屏上跑别的东西，常见做法都不理想：
-
-| 做法 | 问题 |
-|---|---|
-| 退出 Kodi 再开别的程序 | 电视跟着黑屏，播放被打断 |
-| 让 Kodi 把副屏当扩展屏 | 电视输出受影响（分辨率/刷新/窗口被拖走） |
-| 把别的程序做成 Kodi 插件 | 受限于 Kodi 的渲染与插件能力 |
-| 用第二台设备/树莓派 | 多一套硬件，且无法复用同一块屏 |
-| 改 Kodi 源码 | 维护成本高，跟随上游升级困难 |
-
-KoXide 走的是**DRM 租约（DRM lease）**这条路：
-
-1. 用一个 `LD_PRELOAD` 的小垫片（shim）拦截 Kodi 的 DRM 查询，让它**看不到**副屏那个连接器；
-2. 于是 Kodi 只认为存在一个屏幕（主屏），副屏的连接器与 CRTC 空了出来；
-3. 垫片通过 Unix socket 提供一个"租约服务"，把副屏以 **DRM lease** 的形式发给任意客户端；
-4. 同一时刻只有一个客户端持有租约，切换就是**租约所有权的转移**。
-
-因为用的是内核支持的 lease：Kodi 只看到电视并照常驱动它，客户端独占副屏，两边互不干扰，也不需要任何一方重启。
-
----
-
-## 能做什么
-
-- **副屏接管**：Kodi 看不到副屏，副屏交给租约客户端驱动；
-- **四种后端**，都能随时热切换：
+- **主屏零干扰**：垫片（`libkoxide-panel.so`）拦截 Kodi 的 DRM 枚举，仅隐藏副屏连接器；电视分辨率、刷新率与播放完全不受影响。
+- **四种可热切换后端**：
 
   | 后端 | 说明 | 实测帧率（2048×1536） |
   |---|---|---|
-  | `wayland` | sway 合成器 + 自研 presenter（`wl-present`），支持 dma-buf 直出 | 60 fps |
-  | `xvfb+pipe` | Xvfb 渲染，XDamage 矩形变化 + 帧缓冲直读搬运 | 57–60 fps |
-  | `xvfb+dma` | 同上，输出走 dma-buf（GBM），少一次显存拷贝 | 58 fps |
-  | `xorg+lease` | 直接把租约 fd 交给 Xorg（`-masterfd`），零拷贝直驱 CRTC | 无帧计数器，上界为面板 60 Hz |
+  | `wayland`（推荐） | sway headless + `wl-present`（dma-buf 零拷贝直出） | 60 fps |
+  | `xvfb-pipe` | Xvfb `-fbdir` + XDamage 脏区直读搬运 | 57–60 fps |
+  | `xvfb-dma` | Xvfb + GBM dma-buf 线性扫描输出 | 58 fps |
+  | `xorg-lease` | 直接把 lease fd 交给 `Xorg -masterfd`（非会话保持） | 上界 60 Hz |
 
-- **热切换**：切换时旧后端让出租约并进入待命（不退出进程、不关连接），新后端立即接手；
-- **Kodi 内操作**：快捷键打开源列表选择，或用一个键在所有源之间轮转；
-- **触摸透传**：面板触摸事件经宿主桥注入到当前后端的 X/Wayland 会话；
-- **待机画面**：没有客户端持有租约时，垫片在副屏上显示 PM5544 测试图，而不是黑屏；
-- **跨容器**：Kodi 与各显示后端可以跑在不同的 LXC 里，通过共享目录里的 socket 协作。
+- **宿主机 3 条命令一键部署**：统一的 PVE 宿主机入口 `koxide` 自动完成共享目录挂载、DRM 透传、`kodi.service.d/koxide.conf` 注入、Kodi 插件部署、动态分辨率适配与自动路由触摸桥，支持 `--dry-run` 与 `--revert`。
+- **触摸零配置自动随源路由**：宿主触摸桥直接查询 `lease.sock` 的当前持有者，将触摸事件自动路由至共享目录的 `touch-<源名>.sock` / `touch-x.sock`（`0660 root:koxide` + `SO_PEERCRED` 校验），切源即跟随，无需手填容器 IP。
+- **同时点亮编号认屏**：`koxide setup` 一次点亮全部已连接屏幕并显示大号数字编号，抬头一眼确认主屏与副屏。
+- **故障安全与自愈**：切源超时自动标记 `[invalid]`、展示 `NO SIGNAL` 并自动回退原源；无可用源时自动展示 PM5544 待机测试图；支持副屏热插拔自动恢复。
 
 ---
 
-## 不做什么
-
-- 不修改 Kodi 本体，不做 Kodi 插件式渲染；
-- 不接管主屏（主屏始终归 Kodi 自己驱动）；
-- 不提供远程桌面/串流，只处理**本机同一块物理屏**的归属切换；
-- 不保证任意 GPU 都可用——依赖内核 DRM lease 与 `i915` 上的验证结果。
-
-## 部署形态：PVE + LXC
-
-KoXide 面向的是 **Proxmox VE（PVE）上用 LXC 容器跑 Kodi** 的部署形态：
-
-- 物理 GPU 与两块显示输出（**电视** + **副屏**）都接在 **PVE 宿主机**上；
-- **Kodi 跑在容器 A**（本仓库默认 `200`），通过 `dev` 条目透传 GPU 的 `/dev/dri/cardN`；
-- **显示后端跑在容器 B**（默认 `212`；X 后端可用 `211`），透传同一个 `cardN` 与 `renderD128`；
-- 两个容器共享宿主目录（默认 `/srv/koxide/panel` → 容器内 `/opt/panel`），租约套接字与 `panel.conf` 都在这里；
-- 宿主机上不需要运行图形会话（不需要宿主 X/Wayland）。
+## 架构概览（PVE + LXC）
 
 ```
-┌───────────────────── PVE 宿主机（内核持有 DRM 资源）─────────────────────┐
-│  GPU（i915）── TV（主屏，Kodi 驱动）                                      │
-│        └────── 副屏（面板，由租约客户端驱动）                              │
-│                                                                        │
-│  /srv/koxide/panel ──► /opt/panel   两个容器共享：lease.sock、panel.conf   │
-│        ▲                              ▲                                │
-│        │ mp0                          │ mp0                            │
-│  ┌─────┴────────────┐        ┌────────┴─────────────────────┐          │
-│  │ LXC 200（Kodi）   │        │ LXC 212（Wayland）或 211（X） │          │
-│  │  kodi.bin         │        │  sway + wl-present            │          │
-│  │   └ LD_PRELOAD    │        │  或 Xvfb/Xorg + kx-xvfb/kx-xorg│         │
-│  │     垫片           │◄──────►│                               │          │
-│  │   · 隐藏副屏连接器  │ socket │   申请租约、接收 lease fd     │          │
-│  │   · 租约服务        │        │                               │          │
-│  │   · 待机画面/OSD    │        │                               │          │
-│  └─────┬────────────┘        └────────┬─────────────────────┘          │
-│        │ dev: /dev/dri/cardN           │ dev: cardN + renderD128        │
-└────────────────────────────────────────────────────────────────────────┘
+┌───────────────────── PVE 宿主机（内核持有 DRM 资源）────────────────────────┐
+│  GPU（i915）── TV（主屏，Kodi 独占驱动）                                     │
+│        └────── 副屏（面板，由当前活跃显示源通过 DRM lease 独占驱动）            │
+│                                                                           │
+│  panel-touch.py（EVIOCGRAB 触摸设备，查询 lease.sock 自动路由到活跃源 socket） │
+│        │                                                                  │
+│  /srv/koxide/panel ──► /opt/panel   共享目录：lease.sock / panel.conf /    │
+│        ▲                              ▲       touch-<源名>.sock           │
+│        │ mp0                          │ mp0                               │
+│  ┌─────┴──────────────┐      ┌────────┴──────────────────────┐            │
+│  │ LXC 200（Kodi）     │      │ LXC 212（Wayland）/ 211（X）   │            │
+│  │  kodi.bin          │      │  /etc/koxide/display.conf     │            │
+│  │   └ libkoxide-panel│◄────►│  sway + wl-present + wl-inject│            │
+│  │     · 隐藏副屏      │socket│  或 Xvfb/Xorg + kx-xvfb/xorg  │            │
+│  │     · DRM 租约服务  │      │     + kx-xinject              │            │
+│  │     · PM5544/OSD   │      │  动态跟随面板分辨率            │            │
+│  └─────┬──────────────┘      └────────┬──────────────────────┘            │
+│        │ /dev/dri/cardN               │ /dev/dri/cardN + renderD128       │
+└───────────────────────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## 快速上手（PVE 宿主机 3 步部署）
+
+编译并把产物放到 `/srv/koxide/build`（或使用发布包），在 PVE 宿主机安装 `/usr/local/bin/koxide` 后：
+
+```bash
+# 1. 部署 Kodi 容器（自动挂共享目录/GPU、写 systemd drop-in、装插件、首次交互认屏）
+koxide deploy kodi --ct 200
+
+# 2. 部署一个或多个显示源容器（分辨率自动匹配面板）
+koxide deploy display --ct 212 --backend wayland --url http://127.0.0.1/panel/index.html
+koxide deploy display --ct 211 --backend xvfb-pipe --url http://127.0.0.1:8899/
+
+# 3. 部署宿主机自动路由触摸桥（可选，免填容器 IP）
+koxide deploy touch --kodi 200
+
+# 一键体检与验证
+koxide doctor
+koxide status
+koxide switch xvfb-pipe --wait 5
+koxide test
+```
+
+> 以上所有 `deploy` 命令均支持 `--dry-run` 预演与 `--revert` 一键回滚。
+
+---
+
 ## 适用环境
 
-**宿主机（PVE）**
+- **宿主机**：PVE 8/9，Linux 内核支持 `DRM_IOCTL_MODE_CREATE_LEASE`（实测 PVE 9 + `7.0.x` + `i915`）；同一块 GPU 同时接电视与副屏。
+- **容器**：LXC（非 VM，因为 DRM lease 通过内核 fd 跨进程传递）。
+- **不适用**：VM 或跨主机部署、单屏主机、主副屏分属不同 GPU。
 
-- PVE 8/9；本方案在 PVE 9 + 内核 `7.0.x` 上验证；
-- 内核支持 DRM lease（`DRM_IOCTL_MODE_CREATE_LEASE` 可用）；
-- **一块 GPU 同时接电视与副屏**，两条输出在同一个 DRM 设备上（实测 `i915`，副屏为 `HDMI-A-1`）；
-- 宿主机不需要运行 X/Wayland 会话；
-- 副屏带触摸时，宿主需要能访问 `/dev/input/eventX`（触摸桥用）。
-
-**容器（LXC，非 VM）**
-
-| 容器 | 作用 | 必需设备 | 备注 |
-|---|---|---|---|
-| 200 | Kodi + 垫片 | `/dev/dri/cardN` | 垫片在此创建 lease，`LD_PRELOAD` 生效 |
-| 211 | X 后端（pipe / dma / xorg 三选一） | `cardN` + `renderD128` | 用 `panel-x-backend` 切换 |
-| 212 | Wayland 后端（sway） | `cardN` + `renderD128` | |
-
-**共享与权限**
-
-- 宿主目录 `/srv/koxide/panel` 挂到各容器 `/opt/panel`；
-- 必须是**同一份文件系统**（两侧 inode 相同），否则每个容器各有一个 socket，互相连不上；
-- socket 权限 `0660 root:koxide`，各容器内建同名 `koxide` 组（gid 一致）。
-
-**容器内依赖**
-
-- Debian 13 一类发行版；`libdrm`、`libx11`、`libxext`、`libxdamage`、`libgbm`；
-- `Xvfb`（≥ 21.1，支持 `-fbdir`）用于 pipe/dma 后端；`Xorg` 用于 xorg 后端；
-- Kodi 容器内需要能运行 Kodi 与垫片（`LD_PRELOAD`）。
-
-**不适用**
-
-- VM 或跨主机的部署：拿不到宿主 GPU 创建的 lease fd；
-- 只有一块屏幕的机器：没有副屏可接管；
-- 两块输出分属不同 GPU：lease 只能来自同一个 DRM 设备；
-- 希望 Kodi 自己继续使用副屏：本方案的前提就是让 Kodi 看不到副屏。
 ---
 
 ## 文档
 
-- [安装部署](docs/installation.md)：从零把 Kodi 容器与显示容器配起来；
-- [使用手册](docs/manual.md)：配置项、命令、切换操作、排障、性能与已知限制；
-- [客户端搭建与排障](docs/koxide-client-setup.md)：更细的后端与协议说明；
-- [运维笔记](docs/panel-ops.md)：日常巡检与日志。
+- [安装部署指南](docs/installation.md)：从编译/打包到 3 命令一键部署、升级与回滚；
+- [使用与运维手册](docs/manual.md)：配置项、全部命令、四种后端、触摸路由、日志排障与性能基线。
 
 ---
 
 ## 项目状态
 
-已在实验环境验证：
+已在实机环境（PVE 9 + `i915`，主屏 `DP-2 3840×2160@60`，副屏 `HDMI-A-1 2048×1536@60` + `wch.cn TouchScreen`）完成端到端验证：
 
-- 四种后端均可在运行中切换，`wayland ↔ xvfb-pipe / xvfb-dma / xorg-lease` 双向通过；
-- 切换期间另一源保持注册，不出现菜单空窗（实测 96 次采样 0 空窗）；
-- 空闲时不抓帧，CPU 由 Xvfb/Chromium 自身占用主导（约 12–14%）；
-- 触摸注入链路端到端验证（注入坐标与缩放公式一致）。
-
-已知限制见[使用手册的"已知限制"](docs/manual.md#已知限制)。
+- `koxide doctor` 全项通过；
+- `koxide test` 自动化回归 `PASS=35 FAIL=0`（覆盖主屏零中断、双向热切换零 FD/SHM 泄漏、0 次 `PageFlip failed`、T2/T4/T8 协议健壮性、F1/F4/F7/F8 超时与失败自动回退、触摸桥零中断与 `wayland ↔ xvfb-pipe` 自动随源路由）。

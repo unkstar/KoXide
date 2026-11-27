@@ -1,259 +1,179 @@
-# 使用手册
+# 使用与运维手册
 
-面向已经装好 KoXide 的使用者：怎么配、怎么切、怎么看日志、出问题怎么查。
+本文面向已完成安装的用户，涵盖日常配置、统一命令、四种后端特性、触摸自动路由、日志排障与性能基线。
 
-安装步骤见[安装部署](installation.md)。
+安装步骤见 [安装部署指南](installation.md)。
 
 ---
 
-## 基本概念
+## 1. 核心概念与切源语义
 
 | 名词 | 含义 |
 |---|---|
-| 垫片（shim） | `libpanelhook50.so`，`LD_PRELOAD` 进 Kodi，隐藏副屏并对客户端提供租约 |
-| 面板（panel） | 被接管的那块副屏 |
-| agent | 连接到垫片的一个后端客户端，有唯一名字（`wayland` / `xvfb-pipe` / `xvfb-dma` / `xorg-lease`） |
-| holder | 当前持有租约的 agent |
-| 租约（lease） | 内核 DRM lease，把某个连接器 + CRTC + plane 独占给一个客户端 |
-| preferred | 已被请求、但还没完成交接的目标 agent |
+| 垫片（shim） | `libkoxide-panel.so`，通过 `LD_PRELOAD` 注入 Kodi，隐藏副屏并提供 DRM 租约服务 |
+| 面板（panel） | 被 KoXide 接管的副屏 |
+| agent | 连接到 `/opt/panel/lease.sock` 的显示源进程，拥有唯一源名（如 `wayland`、`xvfb-pipe`） |
+| holder | 当前持有 DRM 租约并在副屏上输出画面的 agent |
+| 租约（lease） | 内核 DRM lease，将副屏的连接器 + CRTC + plane 独占授予一个显示源 |
 
-### 切换语义
-
-切换不是"抢"，而是**协商**：
+### 纯 Pull 协商切源与失败回退
 
 ```
-请求方            垫片                        当前 holder        目标 agent
-  │  switch B  →  │                              │                  │
-  │              │  PAUSE(background) ────────→ │                  │
-  │              │ ←──────────────── PAUSE_ACK  │                  │
-  │              │  REVOKE ───────────────────→ │（停止输出，待命）  │
-  │              │  create_lease + 直接交付 ─────────────────────→ │
-  │              │  RESUME（让目标知道可以接）                     │
+请求方            垫片（Kodi 内）              旧 holder            新目标 agent
+  │ switch B ──→ │                              │                      │
+  │              │ PAUSE_REQ(switch) ─────────→ │                      │
+  │              │ ←───────────── PAUSE_ACK     │（停止翻页，保持连接）   │
+  │              │ LEASE_REVOKE ──────────────→ │                      │
+  │              │ RESUME ───────────────────────────────────────────→ │
+  │              │ ←────────────────────────────── LEASE_REQ           │
+  │              │ LEASE_GRANT (SCM_RIGHTS fd) ──────────────────────→ │
+  │              │ ←────────────────────────────── FIRST_FRAME         │
+  │              │ OSD_SHOW ("B") ───────────────────────────────────→ │
 ```
 
-两个关键约定：
-
-1. **让出方进入待命，不退出进程、不关闭控制连接**——所以它一直留在源列表里；
-2. **垫片收回租约后直接把 lease 推给目标**，不需要目标重新申请（`handoff: lease pushed to …`）。
+- **会话保持**：`wayland` / `xvfb-pipe` / `xvfb-dma` 让出租约时不断开控制连接，不重启桌面/浏览器，始终保留在切源菜单中。
+- **并发串行化**：切源事务进行中收到第二个切换请求会立即返回 `NACK (BUSY)`，避免并发竞争。
+- **超时与自动回退**：
+  - 旧源超过 `pause_timeout_ms`（默认 3s）不应答 `PAUSE_ACK` → 强制撤销租约；
+  - 新源超过 `grant_timeout_ms`（默认 10s）未接手或未上报 `FIRST_FRAME` → 撤销租约、将该源标记为 `[invalid]`、副屏显示 `INPUT: <name> - NO SIGNAL` 停留 `no_signal_ms`（默认 5s），随后自动回退到原源；
+  - 手动再次切向该源时会自动清除 `[invalid]` 标记重试。
 
 ---
 
-## 配置参考
+## 2. 双层配置文件
 
-配置文件 `/etc/koxide/panel.conf`（软链到 `/opt/panel/panel.conf`，所有容器共享）：
+KoXide 将**硬件/全局策略**与**每容器显示源参数**清晰拆分为两份文件：
 
-| 键 | 取值 | 说明 |
+### 2.1 全局共享配置：`/etc/koxide/panel.conf`（软链至 `/opt/panel/panel.conf`）
+
+由 Kodi 容器与各显示源共享，建议通过 `koxide setup` 生成：
+
+| 键 | 默认值 | 说明 |
 |---|---|---|
-| `secondary_panel` | 连接器名，如 `HDMI-A-1` | 要接管的面板 |
-| `main_panel` | 连接器名，如 `DP-2` | 主屏；为空表示自动识别 |
-| `panel_mode` | `auto` / 固定分辨率 | 面板模式选择 |
-| `osd_ms` | 毫秒 | 切换时右上角提示持续时长（默认 `3000`） |
-| `capture_fps` | 1–240 | 抓帧目标帧率 |
-| `pause_timeout_ms` | 毫秒 | 切源等待旧源 `PAUSE_ACK` 超时（默认 `3000`） |
-| `grant_timeout_ms` | 毫秒 | 切源等待目标首帧确认超时（默认 `10000`） |
-| `no_signal_ms` | 毫秒 | 切源超时显示 `NO SIGNAL` 后回退原源的停留时长（默认 `5000`） |
-| `backend` | `wayland` / `xvfb+pipe` / `xvfb+dma` / `xorg+lease` | 显示容器该起哪个后端（`koxide-agent` 使用；也兼容简写 `xvfb`/`pipe`/`dma`/`xorg`） |
+| `secondary_panel` | 空（自动选 HDMI） | 副屏连接器名，如 `HDMI-A-1` |
+| `main_panel` | 空 | Kodi 主屏连接器名（如 `DP-2`）；填写后 `koxide-check` 在 Kodi 启动前校验主屏在线 |
+| `panel_mode` | `auto` | `auto` 使用面板首选模式，或指定 `WxH` |
+| `osd_ms` | `3000` | 切源后右上角角标显示时长（毫秒） |
+| `capture_fps` | `60` | 默认抓帧上限（1–240） |
+| `pause_timeout_ms` | `3000` | 切源等待旧源 `PAUSE_ACK` 超时（毫秒） |
+| `grant_timeout_ms` | `10000` | 切源等待新源首帧确认超时（毫秒） |
+| `no_signal_ms` | `5000` | 切源失败显示 `NO SIGNAL` 停留时长（毫秒） |
 
-容器角色文件 `/etc/koxide/role`：
+### 2.2 每容器独立配置：`/etc/koxide/display.conf`
 
-| 值 | 含义 |
-|---|---|
-| `wayland` | 该容器只跑 Wayland 后端 |
-| `x` | 该容器只跑 X 后端 |
+由 `koxide deploy display` 自动写入，各显示源容器独立维护互不干扰：
 
-角色与 `backend` 不匹配时 `koxide-agent` 只待命，不抢租约。
-
-其它环境变量：
-
-| 变量 | 作用 |
-|---|---|
-| `KX_TOUCH_ALLOW` | `kx-xinject` 允许的触摸来源，默认 `127.0.0.1,192.168.2.10` |
-| `KX_DEBUG` | 设置后 `kx-xinject` 打印每个触摸点 |
-| `PANEL_TOUCH_HOST` | 宿主触摸桥的目标容器地址 |
-
----
-
-## 命令参考
-
-### koxide-ctl（在 Kodi 容器内）
-
-```bash
-koxide-ctl status                      # 面板模式、租约状态、holder、agent 列表（含 [non-preserving]/[invalid]）
-koxide-ctl switch <agent> [--wait N]   # 切换到指定 agent；可选等待最多 N 秒确认上屏
-koxide-ctl revoke                      # 归还租约（垫片显示待机画面）
-```
-
-`status` 里几个字段：
-
-| 字段 | 含义 |
-|---|---|
-| `lease` | `free` / `active seq=N` |
-| `holder` | 当前持有者名字（非会话保持后端附带 `[non-preserving]` 标记） |
-| `frames` | 垫片记录的 `FIRST_FRAME` 计数（不是逐帧计数） |
-| `agents` | 已注册的源，按注册顺序（`xorg-lease` 带 `[non-preserving]` 标记） |
-
-### koxide-setup（识别与写入配置）
-
-```bash
-koxide-setup --list               # 列出连接器与 EDID 名
-koxide-setup --ping HDMI-A-1 3 2  # 在连接器上闪 3 次，肉眼确认是哪块屏
-koxide-setup --write              # 按参数写 panel.conf
-koxide-setup --interactive        # 交互式配置
-```
-
-### koxide-agent（显示容器内）
-
-```bash
-koxide-agent serve    # 按 role + backend 启动对应后端（前台）
-koxide-agent status   # 打印当前判定
-koxide-agent doctor   # 自检：设备、socket、配置
-```
-
-### panel-x-backend（X 容器内）
-
-```bash
-panel-x-backend pipe|dma|xorg   # 互斥启用某个 X 后端
-panel-x-backend status          # 三个单元的状态
-```
-
-它会 `enable --now` 选中的单元、`disable --now` 其余两个，所以重启后只自动拉起一个。
-
-### 探针与回归工具
-
-| 工具 | 用途 | 状态 |
+| 键 | 示例 | 说明 |
 |---|---|---|
-| `koxide-regression`（PVE 宿主） | 全链路自动化回归（主屏回归、触摸不中断、T2/T4/T8、F1/F4/F7/F8 超时回退与零泄漏） | 可用（实机 `PASS=34 FAIL=0`） |
-| `kx-fpsprobe --display :99` | 用 XDamage 统计某个 X display 的更新频率 | 可用（反映客户端 damage 率） |
-| `kx-vblank --crtc 504` | 统计 CRTC vblank 频率 | 实验性，非 master fd 上取不到数据 |
+| `SOURCE_NAME` | `wayland` / `xvfb-pipe` | 显示源名称（同时决定 Wayland 触摸 socket 名 `touch-<SOURCE_NAME>.sock`） |
+| `BACKEND` | `wayland` / `xvfb-pipe` / `xvfb-dma` / `xorg-lease` | 本容器运行的后端类型 |
+| `PANEL_URL` | `http://127.0.0.1/panel/index.html` | Kiosk 浏览器打开的页面地址 |
+| `UI_SCALE` | `2` | Wayland 输出缩放倍率 |
+| `CAPTURE_FPS` | `auto` 或数字 | `auto` 继承 `panel.conf` 的 `capture_fps` |
+| `PANEL_MODE` | `auto` 或 `WxH` | `auto` 动态向垫片查询真实面板分辨率（`koxide-ctl status`） |
+
+> 换接不同分辨率的副屏后，所有显示源脚本（sway、Xvfb、Chromium、presenter）会在下次启动时通过 `/usr/local/lib/koxide-common.sh` 自动适配新尺寸，无需手工修改脚本或单元文件。
 
 ---
 
-## 切换操作
+## 3. 命令参考
 
-三种方式等价：
+### 3.1 宿主机统一入口：`koxide`
 
-1. **Kodi 菜单**：`Ctrl+Alt+S` 弹出源列表，选中即切换；
-2. **Kodi 轮转**：`Ctrl+Alt+Z` 直接切到列表里的下一个源；
-3. **命令行**：`koxide-ctl switch <名字>`。
-
-实测行为（2048×1536）：
-
-- 单次切换交接约 **0.8 秒**完成；
-- 切换过程中另一源**不会从列表消失**（96 次采样 0 空窗）；
-- xorg 后端因为要重启 Xorg，画面出现比 pipe/dma 慢约 1 秒。
-
----
-
-## 四种后端
-
-| 后端 | 启动方式 | 特点 | 实测 |
-|---|---|---|---|
-| `wayland` | `panel-display` + `panel-present`（sway + wl-present） | dma-buf 直出，最接近"原生" | 60 fps |
-| `xvfb+pipe` | `panel-x-pipe` | Xvfb + 帧缓冲直读 + damage 矩形 | 57–60 fps，空闲 CPU ≈14% |
-| `xvfb+dma` | `panel-x-dma` | 输出走 dma-buf，少一次显存拷贝 | 58 fps |
-| `xorg+lease` | `panel-xorg-present`（+ `panel-xorg-kiosk` 提供画面） | 租约 fd 直接交给 Xorg，零拷贝 | 无法用帧计数器测量，上界 60 Hz |
-
-### 各自的注意点
-
-- **wayland**：必须等 sway 的 socket 可用再起 presenter；`WLR_EGL_NO_MODIFIERS=1`（i915 只接受线性扫描输出）。
-- **xvfb+pipe / dma**：依赖 `Xvfb -fbdir /tmp/xvfbdir`；`/dev/shm` 不足时会退到慢路径。
-- **dma**：`gbm_bo_map` 是写合并内存，**不能**直接把抓帧写进去（会把容器卡死），必须经可缓存 stage 中转。
-- **xorg**：每次让出都要 `SIGTERM` Xorg，拿回租约时重新 `exec`，所以切换比另外两个慢；`:1` 上没有 kiosk 时是黑屏。
-
----
-
-## 触摸
-
-链路：
-
-```
-面板触摸设备 → 宿主 panel-touch.py（EVIOCGRAB）→ TCP 9500 → 容器内 kx-xinject（X）或 wl-inject（Wayland）
+```bash
+koxide status [--kodi 200]                  # 查看宿主 DRM、垫片租约、触摸路由与共享 socket
+koxide doctor [--kodi 200] [--display 211,212] # 全链路健康体检
+koxide switch <name> [--wait 5] [--kodi 200]   # 切换副屏源并等待确认上屏
+koxide revoke [--kodi 200]                  # 归还租约，副屏切至 PM5544 待机画面
+koxide setup [--kodi 200]                   # 交互式同时点亮全部屏幕编号配置 panel.conf
+koxide upgrade [--kodi 200] [--display 211,212] [--graceful]  # 一键升级全集群
+koxide test                                 # 运行全链路自动化回归测试
 ```
 
-坐标约定：报文是 `<raw_x> <raw_y> <state>`，raw 空间为 16384×9600，注入端按实际分辨率缩放。
+### 3.2 容器内工具
 
-例：注入 `512 384 1`（按下）在 2048×1536 面板上落到 `x=64, y=61`。
-
-注意：`kx-xinject` 同一时刻只服务一个客户端，宿主桥占用期间，容器内另起的测试客户端不会立即生效。
+- **Kodi 容器（200）**
+  - `koxide-ctl status | switch <name> [--wait N] | revoke`
+  - `koxide-setup --list`：列出 DRM 设备、连接器、EDID 名称与首选模式
+  - `koxide-setup --identify [secs]`：同时点亮所有已连接屏幕显示大号编号
+  - `koxide-setup --interactive`：同时点亮编号交互配置并原子写入 `panel.conf`
+  - `koxide-setup --ping <conn> [num] [secs]`：单屏点亮验证
+  - `koxide-check`：Kodi 启动前主屏在位检查（缺失时在全部屏幕提示，按 `F1` 进配置，`Esc` 或 30s 超时写 `/run/koxide/disabled` 临时跳过）
+- **显示源容器（211 / 212）**
+  - `koxide-agent status | doctor`：查看本容器 `display.conf` 解析结果与本地自检
+  - `panel-x-backend pipe | dma | xorg | status`：在 X 容器内互斥切换 X 后端
+  - `koxide-bench`：从 `journalctl` 汇总各后端帧率与帧时间
 
 ---
 
-## 日志与观测
+## 4. 四种后端与性能基线
+
+测试条件：PVE 9 + `i915`、副屏 `2048×1536@60Hz`、全屏高频变化压测：
+
+| 后端 | 服务单元 | 稳态帧率 | 空闲 CPU | 会话保持 | 说明 |
+|---|---|---|---|---|---|
+| `wayland` | `panel-display` + `panel-present` | 60 fps | 低 | 是 | dma-buf 零拷贝直出，`WLR_EGL_NO_MODIFIERS=1` |
+| `xvfb-pipe` | `panel-x-pipe` | 57–60 fps | ≈14% | 是 | Xvfb `-fbdir` + XDamage 脏区直读搬运 |
+| `xvfb-dma` | `panel-x-dma` | 58 fps | ≈12% | 是 | GBM dma-buf 扫描输出，经可缓存 stage 缓冲避免写合并卡顿 |
+| `xorg-lease` | `panel-xorg-present` + `panel-xorg-kiosk` | 上界 60 Hz | ≈45% | **否** | 租约直交 `Xorg -masterfd`，让出时退出 Xorg，切换慢约 1s |
+
+- 静态画面时 `xvfb-pipe` / `xvfb-dma` 零抓帧，不空转消耗 CPU。
+- `xorg-lease` 在 `koxide-ctl status` 与 Kodi 插件中会明确标记 `[non-preserving]`，切换前提示会话将重置。
+
+---
+
+## 5. 触摸自动路由
+
+### 链路与安全模型
+
+```
+副屏触摸屏 (/dev/input/eventX)
+  └─► 宿主 panel-touch.py (EVIOCGRAB 独占)
+        ├─ 每 0.5s 查询 /opt/panel/lease.sock (KXP_CTL_STATUS) 获取当前 holder
+        └─ 连接共享 Unix Socket：
+             · Wayland 源：/opt/panel/touch-<SOURCE_NAME>.sock → wl-inject (virtual-pointer)
+             · X 后端源：  /opt/panel/touch-x.sock            → kx-xinject (XTest)
+```
+
+- **权限与鉴权**：所有触摸 Unix socket 均为 `0660 root:koxide`，服务端通过 `SO_PEERCRED` 强制校验对端 `uid == 0`（仅允许宿主机 root 触摸桥连接）。
+- **实时路由状态**：宿主机 `/run/koxide-touch-route` 实时记录当前 `holder=` 与 `target=`，可通过 `koxide status` 查看。
+- **坐标映射**：协议报文化为 `<raw_x> <raw_y> <down>`（硬件量程 `16384×9600`），注入端按当前输出尺寸等比缩放。
+- **兼容模式**：若因特殊拓扑需要跨网络 TCP 注入，可在服务端显式加 `--port 9500` 并通过 `KX_TOUCH_ALLOW` 配置逗号分隔精确 IP 白名单，在宿主机通过 `PANEL_TOUCH_HOST` 指定目标 IP。
+
+---
+
+## 6. 日志与排障
+
+### 日志位置
 
 | 位置 | 内容 |
 |---|---|
-| `/var/log/kodi-panel-shim.log`（容器 200） | 垫片：注册、租约授予/撤销、切换、handoff |
-| `journalctl -u panel-present`（212） | wayland presenter |
-| `journalctl -u panel-x-pipe` / `panel-x-dma`（211） | X presenter，含 `frame avg` 与 `stats flips` |
-| `journalctl -u panel-xorg-present`（211） | `kx-xorg` 与 Xorg 启动日志 |
-| `journalctl -u panel-touch-x` | 触摸注入连接与错误 |
-| `journalctl -u panel-display` | sway |
+| `/var/log/koxide/panel.log`（Kodi 容器） | 垫片日志：初始化、隐藏过滤、租约授予/撤销、切源超时回退、热插拔（已配置 `/etc/logrotate.d/koxide` 50M×5 轮转） |
+| `journalctl -u panel-present` / `panel-display`（Wayland 容器） | `wl-present` 与 sway 日志 |
+| `journalctl -u panel-x-pipe` / `panel-x-dma` / `panel-xorg-present` / `panel-touch-x`（X 容器） | X 后端呈现与触摸注入日志（含每 5s 一条 `frame avg` 统计） |
+| `journalctl -u panel-touch`（PVE 宿主机） | 触摸设备枚举、grab 与自动路由切换记录 |
 
-`frame avg` 每 5 秒一条，格式：
+### 常见排障
 
-```
-frame avg: cap=3023us copy=0us flip=9892us total=12916us n=282 -> 56.4 fps
-```
-
-`cap` 抓帧+写入、`flip` 等翻页、`n` 本窗口帧数。没有变化时不会打印（说明没在浪费 CPU）。
-
----
-
-## 排障
-
-| 现象 | 原因 | 处理 |
-|---|---|---|
-| 菜单里没有某个源 | 该后端进程没起或没注册 | `koxide-ctl status` 看 `agents`；查对应单元日志 |
-| 切换后另一项消失几秒 | 客户端让出租约时关闭了控制连接（旧版本） | 升级到保持连接的版本 |
-| 切过去黑屏但 holder 正确 | 该后端没有内容源（如 xorg 的 `:1` 没有 kiosk） | 起 `panel-xorg-kiosk` |
-| 停在 PM5544 | 没有 holder，垫片在放待机图 | 看 `holder` 是否为空；重新 `switch` |
-| `connect failed errno=11` | 垫片监听队列被大量重连占满 | 先清理每秒重连的客户端 |
-| `agent … 连续 3 次无 PONG` | 客户端不响应 `PING` | 升级客户端（现版本会回 PONG） |
-| X 后端 `lease failed` 刷屏 | 在待命但没有收到 `RESUME` | 现版本有 30 秒兜底重试；持续刷说明垫片没发 RESUME |
-| 画面卡住不动 | 上一帧后无 damage 且 presenter 已退出 | 查该单元是否 active；必要时 `systemctl restart` |
-| 整个 X 容器无响应 | dma 路径把抓帧直接写进 gbm BO（旧版本） | 只能 `pct reboot`；升级到经 stage 中转的版本 |
+| 现象 | 排查与处理 |
+|---|---|
+| 任何连接或启动异常 | 先在宿主机执行 `koxide doctor` 与 `koxide status`，90% 的挂载/权限/服务问题会直接定位 |
+| 源列表缺少某个后端 | 在对应显示容器查 `koxide-agent doctor` 及 `journalctl -u panel-present` / `panel-x-pipe` |
+| 切源后出现 `NO SIGNAL` 并自动回退 | 查看 `/var/log/koxide/panel.log` 中 `switch timeout` 记录，检查目标源是否卡死或未出首帧；修复后再次 `koxide switch <name>` 自动清除 `[invalid]` |
+| 副屏停在 PM5544 测试图 | 当前无活跃 holder，检查 `koxide status` 中 `agents` 列表并 `koxide switch <name>` |
+| 触摸无响应或未跟随切源 | 运行 `koxide status` 确认 `panel-touch` 为 `active`、`/run/koxide-touch-route` 指向当前源 socket，且 `/opt/panel/touch-*.sock` 权限为 `0660` |
+| 触摸点击误触 Kodi 界面 | 检查 Kodi 容器是否透传了整个 `/dev/input`，如是则把触摸设备对应 `eventX` 绑定到 `/dev/null` |
+| `koxide-check` 拦截 Kodi 启动 | 说明 `panel.conf` 中配置的 `main_panel` 未连接；在屏幕提示界面按 `F1` 重新认屏，或按 `Esc` 临时跳过 |
 
 ---
 
-## 协议概览
+## 7. 协议概览与已知限制
 
-垫片与客户端之间是自定义二进制协议（见 `src/koxide/control_proto.h`）：
+控制协议定义在 [control_proto.h](../src/koxide/control_proto.h)（`AF_UNIX` + `SOCK_SEQPACKET`，小端二进制帧 + `SCM_RIGHTS` 传递 lease fd），涵盖 `HELLO`/`HELLO_ACK`、`PANEL_INFO`、`LEASE_REQ`/`LEASE_GRANT`/`LEASE_REVOKE`、`PAUSE_REQ`/`PAUSE_ACK`/`RESUME`/`FIRST_FRAME`、`OSD_SHOW`、`PING`/`PONG` 与 `CTL_STATUS`/`CTL_SWITCH`/`CTL_REVOKE`。
 
-| 消息 | 方向 | 作用 |
-|---|---|---|
-| `HELLO` / `HELLO_ACK` | 双向 | 注册/握手，携带 agent 名 |
-| `LEASE_REQ` | 客户端 → 垫片 | 申请租约 |
-| `PANEL_INFO` | 垫片 → 客户端 | 面板分辨率与模式表 |
-| `LEASE_GRANT` | 垫片 → 客户端 | 授予（带 lease fd） |
-| `LEASE_REVOKE` | 垫片 → 客户端 | 撤销 |
-| `PAUSE_REQ` / `PAUSE_ACK` | 垫片 ↔ 客户端 | 让出前的暂停握手 |
-| `RESUME` | 垫片 → 客户端 | 你被选中，可以接手 |
-| `FIRST_FRAME` | 客户端 → 垫片 | 已出首帧 |
-| `PING` / `PONG` | 双向 | 存活探测 |
-| `CTL_STATUS` / `CTL_SWITCH` / `CTL_REVOKE` | 控制工具 → 垫片 | `koxide-ctl` 使用 |
+### 已知限制
 
----
-
-## 性能基线
-
-条件：PVE 宿主、i915、面板 2048×1536@60Hz、`xrefresh` 制造全屏变化（属极端情况）。
-
-| 后端 | 稳态帧率 | 抓帧 | 翻页等待 | 空闲 CPU |
-|---|---|---|---|---|
-| wayland | 60 fps | — | — | 低 |
-| xvfb+pipe | 57–60 fps | 1.0–3.2 ms | 9.5–12.6 ms | ≈14% |
-| xvfb+dma | 58 fps | 3.4 ms | 9.0 ms | ≈12% |
-| xorg+lease | 无帧计数器 | — | — | ≈45%（Chromium 主导） |
-
-日常使用（页面局部动画）比压测更轻：静态时 0 帧、CPU 只有 Xvfb/Chromium 自身占用。
-
----
-
-## 已知限制
-
-1. **xorg 后端帧率不可测**：Xorg 没有帧率工具；租约路径上 `drm_vblank_event` tracepoint 计数为 0；`glxgears` 只反映客户端不被节流。只能确认其可见刷新上界是面板 60 Hz。
-2. **dma 多一次中转**：`gbm_bo_map` 是写合并内存，必须 `pread → stage → gbm_bo_write`，比 pipe 多约 0.4 ms，帧率略低。
-3. **xorg 切换慢约 1 秒**：Xorg 在让出时必须退出（会失去 DRM master），拿回租约要重新启动。
-4. **`kx-xinject` 单客户端**：宿主触摸桥占用期间，容器内其它客户端不会立即被处理。
-5. **`kx-vblank` 不可用**：非 master fd 上 `WAIT_VBLANK` 取不到数据，保留作实验工具。
-6. **多后端互斥**：同一容器同一时刻只应有一个 X 后端运行；`panel-x-backend` 已强制这一点。
+1. **`xorg-lease` 帧率不可通过计数器量化**：Xorg 无内置翻页计数，租约路径上 `drm_vblank_event` 计数为 0，仅确认刷新上界为面板 60 Hz；且让出租约时需重启 Xorg，切换慢约 1 秒。
+2. **`xvfb-dma` 需经可缓存中转缓冲**：`gbm_bo_map` 为写合并内存，必须 `pread → stage → gbm_bo_write` 中转，帧率与 `xvfb-pipe` 接近（58 fps）。
+3. **`kx-xinject` 单连接服务**：宿主触摸桥连接期间，容器内另起的测试客户端需等待当前连接释放。
+4. **`kx-vblank` 为实验工具**：在非 master fd 上 `WAIT_VBLANK` 无法采样，仅保留作排障参考。

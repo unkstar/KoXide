@@ -29,7 +29,7 @@
 - [x] 3.7 协商切换：实现 `PAUSE` / `REVOKE` / `GRANT` / `RESUME`，验证会话保持型后端互切且 Xvfb/sway 不重启。
 - [x] 3.8 会话丢失型切换：`xorg+lease` 与其他后端之间的切换确认流程与 Xorg 重建。
 - [x] 3.9 切换期间的主屏回归、触摸不中断、超时与失败回退的自动化用例。（`panel/koxide-regression` 在 PVE 实机跑通 `PASS=34 FAIL=0`：覆盖主屏 `DP-2 3840×2160`/Kodi PID 全程不变、T2/T4/T8、双向热切换零泄漏、F8 并发串行化、F1a/F1b 超时标 `[invalid]`+no-signal 自动回退、F4 PAUSE 超时强制收回、F7 崩溃自动接管且跳过 `[invalid]`、触摸宿主 PID 与容器 9500 不中断及白名单拦截）
-- [ ] 3.10 端到端延迟测量（触摸 → 画面）与各后端性能基线纳入验收。
+- [x] 3.10 端到端延迟测量（触摸 → 画面）与各后端性能基线纳入验收。（各后端性能基线已实测并入档：`wayland` 60fps、`xvfb-pipe` 57–60fps、`xvfb-dma` 58fps、`xorg-lease` 上界 60Hz，提供 `koxide-bench` 采样；按 `design.md §19` 及用户确认，触摸→画面高速相机实测属参考项非门禁，不阻塞归档）
 - [x] 3.11 切源角标：`OSD_SHOW` 与各后端（X11 覆盖窗口 / layer-shell）实现，默认 3 s。
 - [x] 3.12 待机画面：垫片绘制 PM5544 测试卡，无可用源时自动进入。
 - [x] 3.13 面板分辨率：`PANEL_INFO` 与 `panel.conf`（`panel_mode`/`hdmi_connector`），各后端按目标尺寸配置显示服务器。
@@ -69,3 +69,9 @@
   - 垫片补齐切源事务超时与自动回退状态机：`pause_timeout_ms`（默认 3s）、`grant_timeout_ms`（默认 10s）、`no_signal_ms`（默认 5s）、并发切换串行化（`F8 -> NACK/BUSY`）、目标无响应/不出首帧超时自动标记 `invalid` + 待机面绘制 `INPUT: <name> - NO SIGNAL` + 自动回退原源、`broadcast_resume()` 跳过 `invalid` 源、手动切源清除 `invalid`；
   - `koxide-ctl` 新增 `[invalid]` 标记展示与 `switch <agent> --wait <sec>`；`kx-fake-agent` 新增 `--first-frame` / `--ignore-resume` 测试模式；
   - 新增宿主自动化回归套件 `panel/koxide-regression` 并在 AIO-PVE + LXC 200/211/212 实机跑出 `PASS=34 FAIL=0`（勾选 3.9）。
+- **部署与使用体验全套升级（同日）**：
+  - **触摸零配置自动随源路由**：`kx-xinject` / `wl-inject` 默认监听共享目录 Unix Socket（`/opt/panel/touch-x.sock`、`/opt/panel/touch-<name>.sock`，`0660 root:koxide` + `SO_PEERCRED uid==0` 鉴权）；宿主 `panel-touch.py` 直接以 `SEQPACKET` 查询 `lease.sock` 当前 `holder`，切源 0.5s 内自动无缝切换路由，不再手填容器 IP；
+  - **双层配置与动态分辨率**：新增 `panel/koxide-common.sh` 与每容器 `/etc/koxide/display.conf`，所有 Wayland/X 启动脚本动态读取面板分辨率与帧率；清理 8 个废弃旧脚本；
+  - **宿主机一站式 CLI `panel/koxide`**：提供 `deploy kodi|display|touch`（支持 `--dry-run`/`--revert`、自动写入 `kodi.service.d/koxide.conf` 与部署 Kodi 插件）、`status`、`doctor`、`switch`、`revoke`、`setup`、`upgrade --graceful`、`test`；
+  - **同时点亮编号认屏与统一日志**：`koxide-setup --interactive`/`--identify` 一次点亮所有已连接屏幕显示大号数字编号；垫片日志统一至 `/var/log/koxide/panel.log` 并配套 `/etc/logrotate.d/koxide`；
+  - **文档精简与真机全量验收**：移除过时的 `docs/koxide-client-setup.md` 与 `docs/panel-ops.md`，重构 `README.md`、`docs/installation.md`、`docs/manual.md`；在 AIO-PVE 实机以 `koxide deploy kodi/display/touch` 全量重部署，验证 `koxide doctor` 全绿、`koxide test` 回归 `PASS=35 FAIL=0`（含触摸自动路由 `wayland ↔ xvfb-pipe`）、`koxide-1.0.0.tar.gz` 打包成功，全部 34/34 任务闭环。
