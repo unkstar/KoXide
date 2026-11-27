@@ -8,6 +8,7 @@
 *.po text eol=lf
 *.md text eol=lf
 Makefile text eol=lf
+panel/koxide text eol=lf
 panel/koxide-* text eol=lf
 panel/panel-* text eol=lf
 *.png binary

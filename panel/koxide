@@ -1,0 +1,554 @@
+#!/bin/bash
+# koxide — PVE 宿主机一站式部署、状态与运维总入口
+# 用法：
+#   koxide deploy kodi    --ct 200 [--dir /srv/koxide/panel] [--card auto] [--dry-run] [--revert]
+#   koxide deploy display --ct 212 --backend wayland|xvfb-pipe|xvfb-dma|xorg-lease [--name NAME] [--url URL] [--scale 2] [--fps auto|N] [--dry-run] [--revert]
+#   koxide deploy touch   [--kodi 200] [--dry-run] [--revert]
+#   koxide status         [--kodi 200]
+#   koxide doctor         [--kodi 200] [--display 211,212]
+#   koxide switch <name>  [--wait 5] [--kodi 200]
+#   koxide revoke         [--kodi 200]
+#   koxide setup          [--kodi 200]
+#   koxide upgrade        [--kodi 200] [--display 211,212] [--graceful]
+#   koxide test
+set -u
+
+FROM=${KOXIDE_FROM:-/srv/koxide/build}
+REPO=${KOXIDE_REPO:-/srv/koxide/repo}
+DEFAULT_KODI=${KOXIDE_KODI:-200}
+DEFAULT_SHARE=${KOXIDE_SHARE:-/srv/koxide/panel}
+
+log()  { echo "== $*"; }
+info() { echo "   $*"; }
+warn() { echo "WARN: $*" >&2; }
+die()  { echo "ERROR: $*" >&2; exit 1; }
+
+require_pve() { command -v pct >/dev/null 2>&1 || die "必须在 PVE 宿主机上运行（未找到 pct）"; }
+
+detect_card() {
+    local best="" best_n=0
+    for d in /sys/class/drm/card[0-9]; do
+        [ -d "$d" ] || continue
+        local cname n
+        cname=$(basename "$d")
+        n=$(grep -l '^connected$' "$d/${cname}-"*/status 2>/dev/null | wc -l || echo 0)
+        if [ "$n" -gt "$best_n" ]; then best_n=$n; best="/dev/dri/$cname"; fi
+    done
+    [ -n "$best" ] && echo "$best" || echo "/dev/dri/card1"
+}
+
+detect_ct_share_dir() {
+    local ct="$1"
+    local d
+    d=$(pct config "$ct" 2>/dev/null | sed -n 's/^lxc\.mount\.entry:[[:space:]]*\([^[:space:]]*\)[[:space:]]*opt\/panel[[:space:]].*/\1/p' | head -1)
+    [ -n "$d" ] && { echo "$d"; return 0; }
+    d=$(pct config "$ct" 2>/dev/null | sed -n 's/^mp[0-9]*:[[:space:]]*\([^,]*\),mp=\/opt\/panel.*/\1/p' | head -1)
+    [ -n "$d" ] && { echo "$d"; return 0; }
+    return 1
+}
+
+detect_host_panel_dir() {
+    for d in /opt/panel /srv/koxide/panel; do
+        [ -S "$d/lease.sock" ] && { echo "$d"; return 0; }
+    done
+    for d in /srv/koxide/panel /opt/panel; do
+        [ -d "$d" ] && { echo "$d"; return 0; }
+    done
+    echo "$DEFAULT_SHARE"
+}
+
+has_dev_in_ct() {
+    local ct="$1" dev="$2"
+    pct exec "$ct" -- test -e "$dev" 2>/dev/null
+}
+
+next_free_idx() {
+    local ct="$1" prefix="$2"
+    for i in $(seq 0 15); do
+        pct config "$ct" | grep -q "^${prefix}${i}:" || { echo "$i"; return 0; }
+    done
+    echo "9"
+}
+
+push_file() {
+    local ct="$1" src="$2" dst="$3" mode="${4:-0755}"
+    [ -s "$src" ] || die "源文件缺失或为空: $src"
+    local dir
+    dir=$(dirname "$dst")
+    pct exec "$ct" -- mkdir -p "$dir"
+    pct push "$ct" "$src" "${dst}.new"
+    pct exec "$ct" -- sh -c "chmod $mode '${dst}.new' && mv '${dst}.new' '${dst}'"
+}
+
+ensure_ct_base() {
+    local ct="$1"
+    pct exec "$ct" -- sh -c '
+        getent group koxide >/dev/null || groupadd -g 1000 koxide 2>/dev/null || true
+        mkdir -p /etc/koxide /var/log/koxide /usr/local/bin /usr/local/lib /etc/logrotate.d
+        if [ -d /opt/panel ] && [ ! -f /etc/koxide/panel.conf -o -L /etc/koxide/panel.conf ]; then
+            ln -sf /opt/panel/panel.conf /etc/koxide/panel.conf
+        fi
+    '
+    if [ -r "$REPO/panel/koxide.logrotate" ]; then
+        push_file "$ct" "$REPO/panel/koxide.logrotate" /etc/logrotate.d/koxide 0644
+    fi
+}
+
+ensure_ct_mounts() {
+    local ct="$1" share_dir="$2" card="$3" need_render="$4" dry="$5"
+    local changes=()
+    if ! detect_ct_share_dir "$ct" >/dev/null 2>&1; then
+        local mi
+        mi=$(next_free_idx "$ct" mp)
+        changes+=("-mp${mi} ${share_dir},mp=/opt/panel")
+    fi
+    if ! has_dev_in_ct "$ct" "$card"; then
+        local di
+        di=$(next_free_idx "$ct" dev)
+        changes+=("-dev${di} ${card},gid=104")
+    fi
+    if [ "$need_render" = "1" ] && ! has_dev_in_ct "$ct" /dev/dri/renderD128; then
+        local di2
+        di2=$(next_free_idx "$ct" dev)
+        # 若上面已预占 dev idx，顺延 1
+        for c in "${changes[@]}"; do
+            case "$c" in "-dev${di2} "*) di2=$((di2 + 1)) ;; esac
+        done
+        changes+=("-dev${di2} /dev/dri/renderD128,gid=104")
+    fi
+    if [ "${#changes[@]}" -eq 0 ]; then
+        info "LXC $ct 挂载与 DRM 设备已就绪"
+        return 0
+    fi
+    log "LXC $ct 计划新增配置（需短暂停机应用）："
+    for c in "${changes[@]}"; do info "pct set $ct $c"; done
+    if [ "$dry" = "1" ]; then
+        info "[dry-run] 未修改 LXC $ct"
+        return 0
+    fi
+    mkdir -p "$share_dir" && chmod 0775 "$share_dir"
+    local was_running
+    was_running=$(pct status "$ct" | grep -c running || true)
+    pct stop "$ct" >/dev/null 2>&1 || true
+    for c in "${changes[@]}"; do
+        # shellcheck disable=SC2086
+        pct set "$ct" $c || die "pct set $ct $c 失败"
+    done
+    [ "$was_running" = "1" ] && pct start "$ct"
+    sleep 2
+}
+
+deploy_kodi() {
+    require_pve
+    local ct="$DEFAULT_KODI" share_dir="$DEFAULT_SHARE" card="auto" dry=0 revert=0 restart=1
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --ct) ct=$2; shift 2;;
+            --dir) share_dir=$2; shift 2;;
+            --card) card=$2; shift 2;;
+            --from) FROM=$2; shift 2;;
+            --repo) REPO=$2; shift 2;;
+            --dry-run) dry=1; shift;;
+            --revert) revert=1; shift;;
+            --no-restart) restart=0; shift;;
+            *) die "未知参数: $1";;
+        esac
+    done
+    [ "$card" = "auto" ] && card=$(detect_card)
+
+    if [ "$revert" = "1" ]; then
+        log "回滚 Kodi 容器 $ct 的 KoXide 注入配置"
+        if [ "$dry" = "1" ]; then
+            info "[dry-run] 将删除 /etc/systemd/system/kodi.service.d/koxide.conf 并重启 kodi"
+            return 0
+        fi
+        pct exec "$ct" -- sh -c 'rm -f /etc/systemd/system/kodi.service.d/koxide.conf /etc/systemd/system/kodi.service.d/panel.conf && systemctl daemon-reload'
+        [ "$restart" = "1" ] && pct exec "$ct" -- systemctl restart kodi
+        info "已回滚，Kodi 恢复原生独占模式"
+        return 0
+    fi
+
+    log "部署 Kodi 侧 -> LXC $ct (card=$card)"
+    ensure_ct_mounts "$ct" "$share_dir" "$card" 0 "$dry"
+    if [ "$dry" = "1" ]; then
+        info "[dry-run] 将安装 libkoxide-panel.so、koxide-ctl/setup/check、pm5544、kodi.service.d/koxide.conf 与 Kodi 插件"
+        return 0
+    fi
+
+    ensure_ct_base "$ct"
+    push_file "$ct" "$FROM/libkoxide-panel.so" /usr/local/lib/libkoxide-panel.so 0644
+    pct exec "$ct" -- ln -sf /usr/local/lib/libkoxide-panel.so /usr/local/lib/libpanelhook50.so
+    for b in koxide-ctl koxide-setup koxide-check; do
+        push_file "$ct" "$FROM/$b" "/usr/local/bin/$b" 0755
+    done
+    [ -r "$REPO/panel/koxide-selftest" ] && push_file "$ct" "$REPO/panel/koxide-selftest" /usr/local/bin/koxide-selftest 0755
+    [ -r "$REPO/panel/koxide-bench" ] && push_file "$ct" "$REPO/panel/koxide-bench" /usr/local/bin/koxide-bench 0755
+    [ -r "$REPO/panel/assets/pm5544_4k.rgb.gz" ] && push_file "$ct" "$REPO/panel/assets/pm5544_4k.rgb.gz" /usr/share/koxide/pm5544_4k.rgb.gz 0644
+
+    log "写入 Kodi systemd drop-in (/etc/systemd/system/kodi.service.d/koxide.conf)"
+    pct exec "$ct" -- sh -c '
+        mkdir -p /etc/systemd/system/kodi.service.d
+        rm -f /etc/systemd/system/kodi.service.d/panel.conf
+        cat > /etc/systemd/system/kodi.service.d/koxide.conf <<EOF
+[Service]
+ExecStartPre=/usr/local/bin/koxide-check
+Environment=LD_PRELOAD=/usr/local/lib/libkoxide-panel.so
+Environment=KOXIDE_CONF=/etc/koxide/panel.conf
+EOF
+        systemctl daemon-reload
+    '
+
+    if [ -d "$REPO/panel/kodi/addon/script.koxide.switch" ]; then
+        log "安装 Kodi 切源插件 script.koxide.switch"
+        for rel in addon.xml main.py service.py resources/settings.xml \
+                   resources/language/resource.language.en_gb/strings.po \
+                   resources/language/resource.language.zh_cn/strings.po; do
+            [ -r "$REPO/panel/kodi/addon/script.koxide.switch/$rel" ] || continue
+            push_file "$ct" "$REPO/panel/kodi/addon/script.koxide.switch/$rel" \
+                "/root/.kodi/addons/script.koxide.switch/$rel" 0644
+        done
+        [ -r "$REPO/panel/kodi/keymaps/koxide.xml" ] && \
+            push_file "$ct" "$REPO/panel/kodi/keymaps/koxide.xml" /root/.kodi/userdata/keymaps/koxide.xml 0644
+    fi
+
+    if ! pct exec "$ct" -- test -s /opt/panel/panel.conf 2>/dev/null; then
+        if [ -t 0 ]; then
+            log "首次部署未检测到 panel.conf，启动交互认屏向导"
+            pct exec "$ct" -- /usr/local/bin/koxide-setup --interactive --no-start || warn "koxide-setup 未完成，请稍后手动运行 koxide setup"
+        else
+            warn "尚未生成 /opt/panel/panel.conf，请运行: koxide setup --kodi $ct"
+        fi
+    fi
+
+    if [ "$restart" = "1" ]; then
+        log "重启 Kodi 并验证垫片"
+        pct exec "$ct" -- systemctl restart kodi
+        for _ in $(seq 1 15); do
+            pct exec "$ct" -- /usr/local/bin/koxide-ctl status >/dev/null 2>&1 && break
+            sleep 1
+        done
+        pct exec "$ct" -- /usr/local/bin/koxide-ctl status || warn "Kodi 垫片尚未就绪，请查 /var/log/koxide/panel.log"
+    fi
+}
+
+deploy_display() {
+    require_pve
+    local ct="" backend="wayland" name="" url="" scale="" fps="" mode=""
+    local share_dir="$DEFAULT_SHARE" card="auto" dry=0 revert=0 kodi_ct="$DEFAULT_KODI"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --ct) ct=$2; shift 2;;
+            --backend) backend=$2; shift 2;;
+            --name) name=$2; shift 2;;
+            --url) url=$2; shift 2;;
+            --scale) scale=$2; shift 2;;
+            --fps) fps=$2; shift 2;;
+            --mode) mode=$2; shift 2;;
+            --dir) share_dir=$2; shift 2;;
+            --card) card=$2; shift 2;;
+            --kodi) kodi_ct=$2; shift 2;;
+            --from) FROM=$2; shift 2;;
+            --repo) REPO=$2; shift 2;;
+            --dry-run) dry=1; shift;;
+            --revert) revert=1; shift;;
+            *) die "未知参数: $1";;
+        esac
+    done
+    [ -n "$ct" ] || die "请指定显示容器编号: --ct <id>"
+    [ "$card" = "auto" ] && card=$(detect_card)
+
+    # 规范化 backend 名称
+    case "$backend" in
+        wayland|wl) backend="wayland" ;;
+        xvfb+pipe|xvfb-pipe|pipe|xvfb) backend="xvfb-pipe" ;;
+        xvfb+dma|xvfb-dma|dma) backend="xvfb-dma" ;;
+        xorg+lease|xorg-lease|xorg) backend="xorg-lease" ;;
+        *) die "不支持的后端: $backend（可选 wayland | xvfb-pipe | xvfb-dma | xorg-lease）" ;;
+    esac
+
+    if [ "$revert" = "1" ]; then
+        log "停用显示容器 $ct 的 KoXide 服务"
+        if [ "$dry" = "1" ]; then
+            info "[dry-run] 将 disable --now 全部 panel-* 服务并移除 /etc/koxide/display.conf"
+            return 0
+        fi
+        pct exec "$ct" -- systemctl disable --now panel-present panel-display panel-x-pipe panel-x-dma panel-xorg-present panel-xorg-kiosk panel-touch-x panel-kiosk-x panel-xvfb koxide-agent 2>/dev/null || true
+        pct exec "$ct" -- rm -f /etc/koxide/display.conf
+        return 0
+    fi
+
+    # 未显式传参时保留容器内已有的 display.conf 字段（便于 koxide upgrade 幂等升级）
+    read_ct_dconf() {
+        pct exec "$ct" -- sh -c "sed -n 's/^${1}=//p' /etc/koxide/display.conf 2>/dev/null | head -1" 2>/dev/null || true
+    }
+    if [ -z "$name" ]; then
+        local old_b old_n
+        old_b=$(read_ct_dconf BACKEND)
+        old_n=$(read_ct_dconf SOURCE_NAME)
+        if [ "$old_b" = "$backend" ] && [ -n "$old_n" ]; then name="$old_n"; else name="$backend"; fi
+    fi
+    [ -n "$url" ]   || url=$(read_ct_dconf PANEL_URL)
+    [ -n "$url" ]   || url="http://127.0.0.1/panel/index.html"
+    [ -n "$scale" ] || scale=$(read_ct_dconf UI_SCALE)
+    [ -n "$scale" ] || scale="2"
+    [ -n "$fps" ]   || fps=$(read_ct_dconf CAPTURE_FPS)
+    [ -n "$fps" ]   || fps="auto"
+    [ -n "$mode" ]  || mode=$(read_ct_dconf PANEL_MODE)
+    [ -n "$mode" ]  || mode="auto"
+
+    log "部署显示源 -> LXC $ct (backend=$backend name=$name)"
+    ensure_ct_mounts "$ct" "$share_dir" "$card" 1 "$dry"
+    if [ "$dry" = "1" ]; then
+        info "[dry-run] 将写入 /etc/koxide/display.conf (name=$name url=$url scale=$scale fps=$fps) 并启用 $backend 服务"
+        return 0
+    fi
+
+    ensure_ct_base "$ct"
+    push_file "$ct" "$REPO/panel/koxide-common.sh" /usr/local/lib/koxide-common.sh 0644
+    push_file "$ct" "$FROM/koxide-ctl" /usr/local/bin/koxide-ctl 0755
+    push_file "$ct" "$REPO/panel/koxide-agent" /usr/local/bin/koxide-agent 0755
+    [ -r "$REPO/panel/koxide-bench" ] && push_file "$ct" "$REPO/panel/koxide-bench" /usr/local/bin/koxide-bench 0755
+
+    log "写入 /etc/koxide/display.conf"
+    pct exec "$ct" -- sh -c "cat > /etc/koxide/display.conf <<EOF
+# KoXide 显示源配置（由 koxide deploy display 生成）
+SOURCE_NAME=${name}
+BACKEND=${backend}
+PANEL_URL=${url}
+UI_SCALE=${scale}
+CAPTURE_FPS=${fps}
+PANEL_MODE=${mode}
+EOF"
+
+    if [ "$backend" = "wayland" ]; then
+        for b in wl-present wl-inject; do push_file "$ct" "$FROM/$b" "/usr/local/bin/$b" 0755; done
+        for s in panel-display.sh panel-present.sh; do push_file "$ct" "$REPO/panel/$s" "/usr/local/bin/$s" 0755; done
+        for u in panel-display.service panel-present.service; do push_file "$ct" "$REPO/panel/$u" "/etc/systemd/system/$u" 0644; done
+        pct exec "$ct" -- sh -c 'systemctl daemon-reload && systemctl disable --now koxide-agent panel-x-pipe panel-x-dma panel-xorg-present panel-xorg-kiosk panel-touch-x panel-kiosk-x panel-xvfb 2>/dev/null || true; systemctl enable --now panel-display && systemctl restart panel-display && systemctl enable --now panel-present && systemctl restart panel-present'
+    else
+        for b in kx-xvfb kx-xorg kx-xinject; do push_file "$ct" "$FROM/$b" "/usr/local/bin/$b" 0755; done
+        for s in panel-x-backend koxide-x-present xvfb-run.sh kiosk-x.sh; do push_file "$ct" "$REPO/panel/$s" "/usr/local/bin/$s" 0755; done
+        for u in panel-xvfb.service panel-kiosk-x.service panel-touch-x.service panel-x-pipe.service panel-x-dma.service panel-xorg-present.service panel-xorg-kiosk.service; do
+            push_file "$ct" "$REPO/panel/$u" "/etc/systemd/system/$u" 0644
+        done
+        local xmode="pipe"
+        [ "$backend" = "xvfb-dma" ] && xmode="dma"
+        [ "$backend" = "xorg-lease" ] && xmode="xorg"
+        pct exec "$ct" -- sh -c "systemctl daemon-reload && systemctl disable --now panel-present panel-display koxide-agent 2>/dev/null || true; /usr/local/bin/panel-x-backend $xmode && systemctl restart panel-touch-x 2>/dev/null || true"
+        case "$xmode" in
+            pipe) pct exec "$ct" -- systemctl restart panel-x-pipe ;;
+            dma)  pct exec "$ct" -- systemctl restart panel-x-dma ;;
+            xorg) pct exec "$ct" -- systemctl restart panel-xorg-present ;;
+        esac
+    fi
+
+    log "等待源 '$name' 注册到 Kodi 垫片..."
+    local ok=0
+    for _ in $(seq 1 16); do
+        if pct exec "$kodi_ct" -- /usr/local/bin/koxide-ctl status 2>/dev/null | grep -qE "^  - ${name}( |$)"; then
+            ok=1; break
+        fi
+        sleep 0.5
+    done
+    if [ "$ok" = "1" ]; then
+        info "源 '$name' 已成功注册在线"
+    else
+        warn "8 秒内未在 Kodi 垫片看到 '$name'，请运行: koxide doctor"
+    fi
+}
+
+deploy_touch() {
+    require_pve
+    local kodi_ct="$DEFAULT_KODI" dry=0 revert=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --kodi) kodi_ct=$2; shift 2;;
+            --repo) REPO=$2; shift 2;;
+            --dry-run) dry=1; shift;;
+            --revert) revert=1; shift;;
+            *) die "未知参数: $1";;
+        esac
+    done
+    if [ "$revert" = "1" ]; then
+        log "停用宿主触摸桥 panel-touch.service"
+        [ "$dry" = "1" ] && { info "[dry-run] systemctl disable --now panel-touch"; return 0; }
+        systemctl disable --now panel-touch 2>/dev/null || true
+        return 0
+    fi
+    log "部署宿主自动路由触摸桥 (panel-touch.service)"
+    if [ "$dry" = "1" ]; then
+        info "[dry-run] 将安装 /usr/local/sbin/panel-touch.py 与 /etc/systemd/system/panel-touch.service，并移除静态 IP target.conf"
+        return 0
+    fi
+    install -m 0755 "$REPO/panel/host/panel-touch.py" /usr/local/sbin/panel-touch.py
+    install -m 0644 "$REPO/panel/host/panel-touch.service" /etc/systemd/system/panel-touch.service
+    rm -f /etc/systemd/system/panel-touch.service.d/target.conf
+    systemctl daemon-reload
+    systemctl enable --now panel-touch
+    systemctl restart panel-touch
+    sleep 1
+    systemctl is-active panel-touch >/dev/null && info "panel-touch.service 运行中" || warn "panel-touch.service 启动异常"
+    [ -r /run/koxide-touch-route ] && sed 's/^/   /' /run/koxide-touch-route
+    if pct config "$kodi_ct" 2>/dev/null | grep -q "dev/input none bind"; then
+        info "提示：Kodi 容器 $kodi_ct 透传了 /dev/input，建议确认触摸设备已用 /dev/null 屏蔽"
+    fi
+}
+
+cmd_status() {
+    require_pve
+    local kodi_ct="$DEFAULT_KODI"
+    while [ $# -gt 0 ]; do
+        case "$1" in --kodi) kodi_ct=$2; shift 2;; *) shift;; esac
+    done
+    echo "=== 宿主机 DRM 显示输出 ==="
+    for c in /sys/class/drm/card[0-9]/card[0-9]-*; do
+        [ -r "$c/status" ] || continue
+        local st
+        st=$(cat "$c/status")
+        [ "$st" = "connected" ] || continue
+        printf "  %-16s %-10s enabled=%-8s mode=%s\n" "$(basename "$c")" "$st" "$(cat "$c/enabled" 2>/dev/null || echo ?)" "$(head -1 "$c/modes" 2>/dev/null || echo ?)"
+    done
+    echo "=== Kodi 垫片 (LXC $kodi_ct) ==="
+    pct exec "$kodi_ct" -- /usr/local/bin/koxide-ctl status 2>/dev/null | sed 's/^/  /' || echo "  (不可达)"
+    echo "=== 宿主触摸桥 ==="
+    printf "  service : %s (pid=%s)\n" "$(systemctl is-active panel-touch 2>/dev/null || echo inactive)" "$(systemctl show -p MainPID --value panel-touch 2>/dev/null || echo 0)"
+    [ -r /run/koxide-touch-route ] && sed 's/^/  /' /run/koxide-touch-route
+    local pdir
+    pdir=$(detect_host_panel_dir)
+    echo "=== 共享触摸套接字 ($pdir) ==="
+    ls -l "$pdir"/touch-*.sock 2>/dev/null | sed 's/^/  /' || echo "  (无)"
+}
+
+cmd_doctor() {
+    require_pve
+    local kodi_ct="$DEFAULT_KODI" displays="211,212" rc=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --kodi) kodi_ct=$2; shift 2;;
+            --display) displays=$2; shift 2;;
+            *) shift;;
+        esac
+    done
+    ok()  { echo "OK   $*"; }
+    bad() { echo "FAIL $*"; rc=1; }
+
+    local pdir
+    pdir=$(detect_host_panel_dir)
+    [ -S "$pdir/lease.sock" ] && ok "宿主共享目录 $pdir/lease.sock 存在" || bad "未找到 $pdir/lease.sock"
+    local host_ino kodi_ino
+    host_ino=$(stat -c "%d:%i" "$pdir/lease.sock" 2>/dev/null || echo "h")
+    kodi_ino=$(pct exec "$kodi_ct" -- stat -c "%d:%i" /opt/panel/lease.sock 2>/dev/null || echo "k")
+    [ "$host_ino" = "$kodi_ino" ] && ok "LXC $kodi_ct 与宿主 lease.sock inode 一致 ($host_ino)" || bad "LXC $kodi_ct 与宿主 /opt/panel 挂载不一致 ($host_ino vs $kodi_ino)"
+
+    local perm
+    perm=$(stat -c "%a" "$pdir/lease.sock" 2>/dev/null || echo "?")
+    [ "$perm" = "660" ] && ok "lease.sock 权限 0660" || bad "lease.sock 权限为 $perm（期望 0660）"
+
+    pct exec "$kodi_ct" -- /usr/local/bin/koxide-ctl status >/dev/null 2>&1 \
+        && ok "LXC $kodi_ct koxide-ctl status 正常" || bad "LXC $kodi_ct koxide-ctl status 失败"
+
+    IFS=',' read -ra CTS <<< "$displays"
+    for c in "${CTS[@]}"; do
+        [ -n "$c" ] || continue
+        pct status "$c" 2>/dev/null | grep -q running || { bad "LXC $c 未运行"; continue; }
+        local dino
+        dino=$(pct exec "$c" -- stat -c "%d:%i" /opt/panel/lease.sock 2>/dev/null || echo "d")
+        [ "$host_ino" = "$dino" ] && ok "LXC $c 与宿主共享目录一致" || bad "LXC $c 与宿主共享目录不一致 ($host_ino vs $dino)"
+        pct exec "$c" -- /usr/local/bin/koxide-agent doctor >/dev/null 2>&1 \
+            && ok "LXC $c koxide-agent doctor 全绿" || { bad "LXC $c koxide-agent doctor 存在异常："; pct exec "$c" -- /usr/local/bin/koxide-agent doctor | sed 's/^/     /'; }
+    done
+
+    systemctl is-active panel-touch >/dev/null 2>&1 && ok "宿主 panel-touch.service 运行中" || bad "宿主 panel-touch.service 未运行"
+    return $rc
+}
+
+cmd_upgrade() {
+    require_pve
+    local kodi_ct="$DEFAULT_KODI" displays="211,212" graceful=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --kodi) kodi_ct=$2; shift 2;;
+            --display) displays=$2; shift 2;;
+            --from) FROM=$2; shift 2;;
+            --repo) REPO=$2; shift 2;;
+            --graceful) graceful=1; shift;;
+            *) shift;;
+        esac
+    done
+    if [ "$graceful" = "1" ]; then
+        log "优雅归还租约"
+        pct exec "$kodi_ct" -- /usr/local/bin/koxide-ctl revoke >/dev/null 2>&1 || true
+        sleep 1
+    fi
+    deploy_kodi --ct "$kodi_ct" --from "$FROM" --repo "$REPO"
+    IFS=',' read -ra CTS <<< "$displays"
+    for c in "${CTS[@]}"; do
+        [ -n "$c" ] || continue
+        local b
+        b=$(pct exec "$c" -- sh -c 'sed -n "s/^BACKEND=//p" /etc/koxide/display.conf 2>/dev/null | head -1' || true)
+        [ -n "$b" ] || { warn "LXC $c 缺少 /etc/koxide/display.conf，跳过"; continue; }
+        deploy_display --ct "$c" --backend "$b" --from "$FROM" --repo "$REPO"
+    done
+    deploy_touch --kodi "$kodi_ct" --repo "$REPO"
+    cmd_doctor --kodi "$kodi_ct" --display "$displays"
+}
+
+usage() {
+    cat <<EOF
+KoXide 宿主机统一运维入口
+
+用法:
+  koxide deploy kodi    --ct <id> [--dir DIR] [--card auto] [--dry-run] [--revert]
+  koxide deploy display --ct <id> --backend wayland|xvfb-pipe|xvfb-dma|xorg-lease [--name NAME] [--url URL] [--scale 2] [--fps auto|N] [--dry-run] [--revert]
+  koxide deploy touch   [--kodi <id>] [--dry-run] [--revert]
+  koxide status         [--kodi <id>]
+  koxide doctor         [--kodi <id>] [--display 211,212]
+  koxide switch <name>  [--wait N] [--kodi <id>]
+  koxide revoke         [--kodi <id>]
+  koxide setup          [--kodi <id>]
+  koxide upgrade        [--kodi <id>] [--display 211,212] [--graceful]
+  koxide test           (运行 3.9 自动化回归套件)
+EOF
+}
+
+case "${1:-}" in
+    deploy)
+        shift
+        case "${1:-}" in
+            kodi)    shift; deploy_kodi "$@" ;;
+            display) shift; deploy_display "$@" ;;
+            touch)   shift; deploy_touch "$@" ;;
+            *) usage; exit 2 ;;
+        esac
+        ;;
+    status)  shift; cmd_status "$@" ;;
+    doctor)  shift; cmd_doctor "$@" ;;
+    switch)
+        shift
+        require_pve
+        target="${1:-}"; [ -n "$target" ] || { usage; exit 2; }; shift
+        kodi_ct="$DEFAULT_KODI"; wait_arg=()
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --kodi) kodi_ct=$2; shift 2;;
+                --wait) wait_arg=(--wait "$2"); shift 2;;
+                *) shift;;
+            esac
+        done
+        pct exec "$kodi_ct" -- /usr/local/bin/koxide-ctl switch "$target" "${wait_arg[@]}"
+        ;;
+    revoke)
+        shift; require_pve
+        kodi_ct="$DEFAULT_KODI"; [ "${1:-}" = "--kodi" ] && kodi_ct=$2
+        pct exec "$kodi_ct" -- /usr/local/bin/koxide-ctl revoke
+        ;;
+    setup)
+        shift; require_pve
+        kodi_ct="$DEFAULT_KODI"; [ "${1:-}" = "--kodi" ] && kodi_ct=$2
+        pct exec "$kodi_ct" -- /usr/local/bin/koxide-setup --interactive
+        ;;
+    upgrade) shift; cmd_upgrade "$@" ;;
+    test)    exec /usr/local/bin/koxide-regression ;;
+    -h|--help|"") usage ;;
+    *) die "未知命令: $1（运行 koxide --help 查看用法）" ;;
+esac

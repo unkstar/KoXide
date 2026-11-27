@@ -77,7 +77,10 @@ static unsigned long now_ms_mono(void) {
 }
 
 static void shim_log(const char *fmt, ...) {
-    FILE *f = fopen("/var/log/kodi-panel-shim.log", "a");
+    static int dir_ok = 0;
+    if (!dir_ok) { mkdir("/var/log/koxide", 0755); dir_ok = 1; }
+    FILE *f = fopen("/var/log/koxide/panel.log", "a");
+    if (!f) f = fopen("/var/log/kodi-panel-shim.log", "a");
     if (!f) return;
     va_list ap; va_start(ap, fmt);
     fprintf(f, "[%ld] ", (long)time(NULL));
