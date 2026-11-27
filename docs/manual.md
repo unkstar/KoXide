@@ -49,7 +49,7 @@
 | `panel_mode` | `auto` / 固定分辨率 | 面板模式选择 |
 | `osd_ms` | 毫秒 | 切换时左上角提示持续时长 |
 | `capture_fps` | 1–240 | 抓帧目标帧率 |
-| `backend` | `wayland` / `xvfb` / `xvfb-dma` / `xorg` | 显示容器该起哪个后端（`koxide-agent` 使用） |
+| `backend` | `wayland` / `xvfb+pipe` / `xvfb+dma` / `xorg+lease` | 显示容器该起哪个后端（`koxide-agent` 使用；也兼容简写 `xvfb`/`pipe`/`dma`/`xorg`） |
 
 容器角色文件 `/etc/koxide/role`：
 
@@ -85,9 +85,9 @@ koxide-ctl revoke            # 归还租约（垫片显示待机画面）
 | 字段 | 含义 |
 |---|---|
 | `lease` | `free` / `active seq=N` |
-| `holder` | 当前持有者名字 |
+| `holder` | 当前持有者名字（非会话保持后端附带 `[non-preserving]` 标记） |
 | `frames` | 垫片记录的 `FIRST_FRAME` 计数（不是逐帧计数） |
-| `agents` | 已注册的源，按注册顺序 |
+| `agents` | 已注册的源，按注册顺序（`xorg-lease` 带 `[non-preserving]` 标记） |
 
 ### koxide-setup（识别与写入配置）
 

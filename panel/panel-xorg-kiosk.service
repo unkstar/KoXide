@@ -1,0 +1,14 @@
+[Unit]
+Description=Panel kiosk for xorg backend (Chromium on :1)
+After=panel-xorg-present.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:1
+ExecStart=/usr/local/bin/kiosk-x.sh :1
+Restart=always
+RestartSec=2
+PrivateTmp=no
+
+[Install]
+WantedBy=multi-user.target

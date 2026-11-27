@@ -1,11 +1,11 @@
 #!/bin/bash
-# koxide-package — 打发布包：tar.gz（bin/lib/units/docs/install.sh/VERSION）
-# 用法：koxide-package --from /srv/koxide/build --version 0.9.0 [--out /srv/koxide/releases]
+# koxide-package — 打发布包：tar.gz（bin/lib/units/assets/docs/install.sh/VERSION）
+# 用法：koxide-package --from /srv/koxide/build --version 0.9.2 [--out /srv/koxide/releases]
 set -u
 FROM=${KOXIDE_FROM:-/srv/koxide/build}
-VER=$(cat /srv/koxide/VERSION 2>/dev/null || echo 0.0.0)
+VER=$(cat /srv/koxide/VERSION 2>/dev/null || echo 0.9.2)
 OUT=/srv/koxide/releases
-REPO=${KOXIDE_REPO:-/d/repo/KoXide}
+REPO=${KOXIDE_REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 while [ $# -gt 0 ]; do
   case "$1" in
     --from) FROM=$2; shift 2;;
@@ -18,22 +18,29 @@ done
 mkdir -p "$OUT"
 NAME=koxide-$VER
 STAGE=$(mktemp -d)/$NAME
-mkdir -p "$STAGE"/{bin,lib,units,docs,etc}
+mkdir -p "$STAGE"/{bin,lib,units,assets,docs,etc,host}
 
 echo "== 收集二进制（来自 $FROM）"
-for f in wl-present kx-xvfb kx-xorg kx-xinject koxide-ctl koxide-setup koxide-check koxide-agent; do
-  if [ -s "$FROM/$f" ]; then install -m 0755 "$FROM/$f" "$STAGE/bin/$f"; elif [ -e "$FROM/$f" ]; then echo "  错误：empty artifact $f" >&2; exit 1; else echo "  警告：缺少 $f"; fi
+for f in wl-present wl-inject kx-xvfb kx-xorg kx-xinject koxide-ctl koxide-setup koxide-check; do
+  if [ -s "$FROM/$f" ]; then install -m 0755 "$FROM/$f" "$STAGE/bin/$f"
+  elif [ -e "$FROM/$f" ]; then echo "  错误：empty artifact $f" >&2; exit 1
+  else echo "  警告：缺少 $f"; fi
 done
 [ -s "$FROM/libkoxide-panel.so" ] && install -m 0644 "$FROM/libkoxide-panel.so" "$STAGE/lib/" || { echo "  错误：垫片缺失或为空" >&2; exit 1; }
 
-echo "== 收集脚本/单元/文档"
-for s in panel-display.sh panel-present.sh panel-xvfb-run.sh panel-xinject-run.sh koxide-selftest koxide-bench; do
+echo "== 收集脚本/单元/素材/文档"
+for s in koxide-agent panel-x-backend panel-display.sh panel-present.sh xvfb-run.sh kiosk-x.sh koxide-selftest koxide-bench; do
   [ -e "$REPO/panel/$s" ] && install -m 0755 "$REPO/panel/$s" "$STAGE/bin/$s"
 done
 [ -e "$REPO/panel/install.sh" ] && install -m 0755 "$REPO/panel/install.sh" "$STAGE/install.sh"
 for u in "$REPO"/panel/*.service; do [ -e "$u" ] && install -m 0644 "$u" "$STAGE/units/"; done
-[ -e "$REPO/docs/koxide-client-setup.md" ] && install -m 0644 "$REPO/docs/koxide-client-setup.md" "$STAGE/docs/"
-[ -e /srv/koxide/panel/panel.conf ] && install -m 0644 /srv/koxide/panel/panel.conf "$STAGE/etc/panel.conf.example" || true
+[ -e "$REPO/panel/assets/pm5544_4k.rgb.gz" ] && install -m 0644 "$REPO/panel/assets/pm5544_4k.rgb.gz" "$STAGE/assets/"
+[ -e "$REPO/panel/host/panel-touch.py" ] && install -m 0755 "$REPO/panel/host/panel-touch.py" "$STAGE/host/"
+[ -e "$REPO/panel/host/panel-touch.service" ] && install -m 0644 "$REPO/panel/host/panel-touch.service" "$STAGE/host/"
+for d in installation.md manual.md koxide-client-setup.md; do
+  [ -e "$REPO/docs/$d" ] && install -m 0644 "$REPO/docs/$d" "$STAGE/docs/"
+done
+[ -e /opt/panel/panel.conf ] && install -m 0644 /opt/panel/panel.conf "$STAGE/etc/panel.conf.example" || true
 echo "$VER" > "$STAGE/VERSION"
 
 echo "== 打包"

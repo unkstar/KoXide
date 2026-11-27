@@ -1,14 +1,16 @@
 #!/bin/bash
-# koxide-install-client — 把构建产物安装到目标容器（幂等），并做一次自检
-# 用法：koxide-install-client --target 212 --from /opt/lab/shim [--restart]
+# koxide-install-client — 把构建产物安装到目标容器（幂等），按容器角色分发并自检
+# 用法：koxide-install-client --target 212 --from /srv/koxide/build [--kodi] [--restart]
 set -u
 TARGET=${KOXIDE_TARGET:-212}
-FROM=${KOXIDE_FROM:-/opt/lab/shim}
+FROM=${KOXIDE_FROM:-/srv/koxide/build}
+IS_KODI=0
 RESTART=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --target) TARGET=$2; shift 2;;
     --from) FROM=$2; shift 2;;
+    --kodi) IS_KODI=1; shift;;
     --restart) RESTART=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
@@ -16,39 +18,59 @@ done
 command -v pct >/dev/null || { echo "must run on PVE host" >&2; exit 1; }
 
 step() { echo "== $*"; }
-step "检查源目录 $FROM"
-for f in libkoxide-panel.so koxide-ctl koxide-setup koxide-check kx-xvfb kx-xorg kx-xinject; do
-  [ -e "$FROM/$f" ] || { echo "缺少 $FROM/$f" >&2; exit 1; }
-done
+install_bin() {
+  local src="$1" dst="$2"
+  pct push "$TARGET" "$src" "${dst}.new"
+  pct exec "$TARGET" -- sh -c "chmod 0755 '${dst}.new' && mv '${dst}.new' '${dst}'"
+}
 
-step "安装垫片与控制工具到 $TARGET"
-pct push "$TARGET" "$FROM/libkoxide-panel.so" /usr/local/lib/libpanelhook50.so.new
-pct exec "$TARGET" -- sh -c "mv /usr/local/lib/libpanelhook50.so.new /usr/local/lib/libpanelhook50.so"
-for b in koxide-ctl koxide-setup koxide-check; do
-  pct push "$TARGET" "$FROM/$b" "/usr/local/bin/$b.new"
-  pct exec "$TARGET" -- sh -c "chmod +x /usr/local/bin/$b.new && mv /usr/local/bin/$b.new /usr/local/bin/$b"
-done
-
-step "安装后端可执行（若目标容器是显示客户端）"
-if pct exec "$TARGET" -- test -S /tmp/xdg/wayland-1 2>/dev/null || pct exec "$TARGET" -- test -e /dev/dri/renderD128 2>/dev/null; then
-  for b in kx-xvfb kx-xorg kx-xinject; do
-    pct push "$TARGET" "$FROM/$b" "/usr/local/bin/$b.new"
-    pct exec "$TARGET" -- sh -c "chmod +x /usr/local/bin/$b.new && mv /usr/local/bin/$b.new /usr/local/bin/$b"
-  done
-  echo "已安装 kx-xvfb / kx-xorg / kx-xinject"
-else
-  echo "跳过（目标看上去不是显示客户端容器）"
+if [ "$IS_KODI" = "0" ] && pct exec "$TARGET" -- test -x /usr/bin/kodi 2>/dev/null; then
+  IS_KODI=1
 fi
 
-step "配置链接与目录"
-pct exec "$TARGET" -- sh -c "mkdir -p /etc/koxide /var/log/koxide; [ -e /opt/panel/panel.conf ] || cp /etc/koxide/panel.conf /opt/panel/panel.conf 2>/dev/null || true; ln -sf /opt/panel/panel.conf /etc/koxide/panel.conf"
+step "检查源目录 $FROM"
+for b in koxide-ctl koxide-setup koxide-check; do
+  [ -s "$FROM/$b" ] || { echo "缺少或为空: $FROM/$b" >&2; exit 1; }
+done
+
+step "确保 koxide 组与配置目录（容器 $TARGET）"
+pct exec "$TARGET" -- sh -c "getent group koxide >/dev/null || groupadd -g 1000 koxide 2>/dev/null || true; mkdir -p /etc/koxide /var/log/koxide; [ -e /opt/panel/panel.conf ] && ln -sf /opt/panel/panel.conf /etc/koxide/panel.conf || true"
+
+step "安装控制与配置工具到 $TARGET"
+for b in koxide-ctl koxide-setup koxide-check; do
+  install_bin "$FROM/$b" "/usr/local/bin/$b"
+done
+
+if [ "$IS_KODI" = "1" ]; then
+  step "安装 Kodi 侧垫片到 $TARGET"
+  [ -s "$FROM/libkoxide-panel.so" ] || { echo "缺少或为空: $FROM/libkoxide-panel.so" >&2; exit 1; }
+  pct push "$TARGET" "$FROM/libkoxide-panel.so" /usr/local/lib/libpanelhook50.so.new
+  pct exec "$TARGET" -- sh -c "chmod 0644 /usr/local/lib/libpanelhook50.so.new && mv /usr/local/lib/libpanelhook50.so.new /usr/local/lib/libpanelhook50.so"
+else
+  step "安装显示后端可执行文件到 $TARGET"
+  for b in wl-present wl-inject kx-xvfb kx-xorg kx-xinject koxide-agent; do
+    if [ -s "$FROM/$b" ]; then
+      install_bin "$FROM/$b" "/usr/local/bin/$b"
+    else
+      echo "  跳过未提供: $b"
+    fi
+  done
+fi
 
 if [ "$RESTART" = "1" ]; then
   step "重启服务"
-  pct exec "$TARGET" -- systemctl restart koxide-agent 2>/dev/null || true
-  pct exec "$TARGET" -- systemctl restart panel-present 2>/dev/null || true
+  if [ "$IS_KODI" = "1" ]; then
+    pct exec "$TARGET" -- systemctl restart kodi 2>/dev/null || true
+  else
+    pct exec "$TARGET" -- systemctl restart panel-present 2>/dev/null || true
+    pct exec "$TARGET" -- systemctl try-restart panel-x-pipe panel-x-dma panel-xorg-present panel-touch-x 2>/dev/null || true
+  fi
 fi
 
-step "自检 doctor"
-pct exec "$TARGET" -- /usr/local/bin/koxide-agent doctor || true
+step "自检"
+if [ "$IS_KODI" = "1" ]; then
+  pct exec "$TARGET" -- /usr/local/bin/koxide-ctl status || true
+else
+  pct exec "$TARGET" -- /usr/local/bin/koxide-agent doctor || true
+fi
 echo "安装完成：$TARGET"

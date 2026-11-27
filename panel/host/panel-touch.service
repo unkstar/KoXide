@@ -1,0 +1,13 @@
+[Unit]
+Description=Panel touch bridge (evdev -> tcp 9500)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/sbin/panel-touch.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

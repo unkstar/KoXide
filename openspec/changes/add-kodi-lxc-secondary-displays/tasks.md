@@ -38,18 +38,30 @@
 - [x] 3.16 `koxide-install-client` 与 `koxide-lxc-setup`：幂等安装、LXC 绑定修改可回滚、自动 doctor。
 - [x] 3.17 `docs/koxide-client-setup.md`：四种后端的分步指引与常见故障。
 - [x] 3.18 `koxide-setup` 交互式配置：点亮编号确认主副屏、分辨率与帧率选择、写 `panel.conf`。
-- [ ] 3.19 交付与升级：tar.gz + install.sh、stop→replace→start、`--graceful` 归还租约。
+- [x] 3.19 交付与升级：tar.gz + install.sh、stop→replace→start、`--graceful` 归还租约。
 - [x] 3.20 日志与观测：`/var/log/koxide/*`、logrotate、`koxide-ctl status` 字段。
-- [x] 3.21 安全：socket `0660` + `koxide` 组、触摸注入来源校验。（实测：`srw-rw---- root koxide /opt/panel/lease.sock`，组 `koxide` gid1000 存在；`kx-xinject` 允许列表默认 `127.0.0.1,192.168.2.10`，越权来源被拒）
+- [x] 3.21 安全：socket `0660` + `koxide` 组、触摸注入来源校验。（实测：`srw-rw---- root koxide /opt/panel/lease.sock`，组 `koxide` gid1000 存在；`kx-xinject` 与 `wl-inject` 均采用逗号分隔精确 IP 白名单，前缀子串绕过与越权来源均被拒）
 - [x] 3.22 行为边界：单屏不出租、无配置不接管、hook 未命中不提供租约。（代码与日志双重确认：`no config … not taking over`、`shim disabled by /run/koxide/disabled`、`single display (%d), not offering lease service`）
+- [x] 3.22a `koxide-check`：Kodi 启动前检查主屏，缺失时在所有屏显示提示并暂停启动。
+- [x] 3.22b 垫片热插拔巡检（面板出现/消失/换屏，不重启 Kodi）与动态隐藏过滤。
+
 ## 执行记录（2026-11-26）
 
 - 性能基线已实测并写入 `docs/koxide-client-setup.md`「性能实测」一节：pipe 57–60 fps、dma 58 fps、xorg 无抓帧路径（无法用帧计数器量化）。
 - 3.10 的**性能基线**部分已具备数据；**触摸→画面端到端延迟**仍未测量，故保留未勾选。
 - 3.9 的自动化用例未建立；本轮只做了人工切换验证（含 `wayland ↔ xvfb-pipe`、`wayland ↔ xorg-lease` 双向）。
-- 3.21 / 3.22 未在本轮复核，保持未勾选。
 - xorg 帧率无法量化：Xorg 无帧率工具，租约路径上 `drm_vblank_event` tracepoint 计数为 0；已验证其可见刷新上界为面板 60Hz，写入文档。
 - 重启验证完成：211 重启后仅 `panel-xvfb/kiosk-x/touch-x/x-pipe` 自启，`x-dma`、`xorg-present` 保持 inactive，单元参数（`--fps 60 --fbdir`）保留；对应 P1-5/P1-6 已闭环。
 
-- [x] 3.22b 垫片热插拔巡检（面板出现/消失/换屏，不重启 Kodi）与动态隐藏过滤。
-- [x] 3.22a `koxide-check`：Kodi 启动前检查主屏，缺失时在所有屏显示提示并暂停启动。
+## 执行记录（2026-11-27 代码评审与 P0/P1 修复）
+
+- 补齐顶层 `Makefile`（含 `wayland-scanner` 生成 `vp.xml`/`export.xml`/`layer-shell.xml`/`xdg-shell.xml`）与 `.gitattributes`（全脚本 LF），全部 12 个目标在 LXC 212 上以 `-O2 -Wall -Wextra` 0 警告编译通过。
+- 修复全部 P0/P1 缺陷并完成 PVE / LXC 200 / 211 / 212 实机部署与回归：
+  - `control_proto.h`：增加长度边界校验、`MSG_NOSIGNAL`、`MSG_CMSG_CLOEXEC` 及 `recv_fd==NULL` 时的 `SCM_RIGHTS` FD 关闭，版本不匹配回 `NACK/BAD_VERSION`；
+  - `panelhook.c`：修复 `g_drm_lock` 锁保护与 `real_getplaneresources` 避免自死锁、热插拔重建前释放旧 dumb/FB/mmap 且不重复起线程、全部 `res` 释放、纯 Pull 切换语义（消除 Push/Pull 竞争）、非法切换目标拒接不撤销现持有者、记录并透传 `agent_caps`、`KXP_PONG` 处理及首帧下发 `KXP_OSD_SHOW`；
+  - `kx-xvfb.c`：修复 `retry_lease` 全套资源泄漏（5 轮切换前后 FD/SHM 均 0 增长）、双缓冲 XDamage 脏区并集、XWD 大端头 `ntohl()`（实机 `header=160 ncolors=256 off=3232`）、移除退化 `SetCrtc` 后的 50ms 空等；
+  - `kx-xorg.c`：声明非会话保持能力（`[non-preserving]`）、检查 `fork()` 失败、`PR_SET_PDEATHSIG` 与超时 `SIGKILL` 清理、上报 `FIRST_FRAME`；
+  - `wl-present.c` / `osd.c`：修复 `PAUSE_REQ` 立即停翻页（切换 0 次 `PageFlip failed`）、`errno` 保留、`CLOCK_MONOTONIC`、动态 OSD 文本、`fs.fd[]=-1` 防误关 stdin；
+  - `kx-xinject.c` / `wl-inject.c`：精确逗号分隔 IP 白名单（拦截子串绕过）、`wl-inject` 对齐 `16384×9600` 硬件量程；
+  - `koxide-setup.c` / `koxide-check.c`：自动发现 DRM 卡、EDID `>=128`、多屏排重 CRTC、监听全部键盘 `eventX`、原子写配置；
+  - 同步 211 实机 systemd 单元、`panel-x-backend`、`xvfb-run.sh`、宿主 `panel-touch.py` 及 Kodi 插件报错与非会话保持提示、`strings.po`；完成 `koxide-0.9.2.tar.gz` 打包验证（勾选 3.19）。

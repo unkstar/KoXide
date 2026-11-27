@@ -7,8 +7,8 @@ ok()   { echo "PASS $*"; PASS=$((PASS+1)); }
 bad()  { echo "FAIL $*"; FAIL=$((FAIL+1)); }
 
 status_out() { $CTL status 2>/dev/null; }
-holder()     { status_out | sed -n "s/^holder *: *//p" | head -1; }
-agents()     { status_out | sed -n "s/^[[:space:]]*-[[:space:]]*//p"; }
+holder()     { status_out | sed -n "s/^holder *: *//p" | head -1 | sed "s/ *\[.*$//"; }
+agents()     { status_out | sed -n "s/^[[:space:]]*-[[:space:]]*//p" | sed "s/ *\[.*$//"; }
 
 out=$(status_out)
 [ -n "$out" ] && ok "koxide-ctl status 有响应" || { bad "koxide-ctl status 无响应"; exit 1; }

@@ -1,0 +1,15 @@
+[Unit]
+Description=Panel X backend: xvfb+pipe (agent xvfb-pipe)
+After=panel-xvfb.service
+Requires=panel-xvfb.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kx-xvfb --name xvfb-pipe --display :99 --fps 60 --fbdir /tmp/xvfbdir
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+PrivateTmp=no
+
+[Install]
+WantedBy=multi-user.target

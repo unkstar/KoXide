@@ -38,7 +38,7 @@
 1. **共享目录**：宿主上建立 `/srv/koxide/panel`，两个容器都挂载到 `/opt/panel`：
 
    ```bash
-   mkdir -p /srv/koxide/panel && chmod 777 /srv/koxide/panel
+   mkdir -p /srv/koxide/panel && chmod 0775 /srv/koxide/panel
    pct set 200 -mp0 /srv/koxide/panel,mp=/opt/panel
    pct set 212 -mp0 /srv/koxide/panel,mp=/opt/panel
    ```

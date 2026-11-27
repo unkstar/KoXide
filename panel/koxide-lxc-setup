@@ -30,17 +30,19 @@ case "$MODE" in
     has_mp "$KODI" "$DIR" && echo "OK   LXC $KODI 已挂载 /opt/panel" || { echo "MISS LXC $KODI 未挂载 /opt/panel"; rc=1; }
     has_mp "$DISP" "$DIR" && echo "OK   LXC $DISP 已挂载 /opt/panel" || { echo "MISS LXC $DISP 未挂载 /opt/panel"; rc=1; }
     for c in "$KODI" "$DISP"; do
-      pct exec "$c" -- test -e /dev/dri/card1 2>/dev/null \
-        && echo "OK   LXC $c 有 /dev/dri/card1" || { echo "MISS LXC $c 看不到 /dev/dri/card1"; rc=1; }
+      pct exec "$c" -- sh -c 'test -e /dev/dri/card0 -o -e /dev/dri/card1' 2>/dev/null \
+        && echo "OK   LXC $c 有 DRM card 设备" || { echo "MISS LXC $c 看不到 /dev/dri/card*"; rc=1; }
     done
+    pct exec "$DISP" -- test -e /dev/dri/renderD128 2>/dev/null \
+      && echo "OK   LXC $DISP 有 /dev/dri/renderD128" || { echo "MISS LXC $DISP 看不到 /dev/dri/renderD128"; rc=1; }
     [ $rc -eq 0 ] && echo "--- 全部就绪" || echo "--- 有缺失项"
     exit $rc;;
 
   apply)
-    mkdir -p "$DIR" && chmod 777 "$DIR" && echo "shared dir: $DIR"
+    mkdir -p "$DIR" && chmod 0775 "$DIR" && echo "shared dir: $DIR (0775)"
     for c in "$KODI" "$DISP"; do
       if has_mp "$c" "$DIR"; then echo "LXC $c: 已配置，跳过"; continue; fi
-      echo "LXC $c: 需要停机添加 mp0 -> /opt/panel（已自动执行）"
+      echo "LXC $c: 将添加 mp0: $DIR,mp=/opt/panel（需重启容器）"
       was_running=$(pct status "$c" | grep -c running || true)
       pct stop "$c" >/dev/null 2>&1 || true
       pct set "$c" -mp0 "$DIR,mp=/opt/panel" || { echo "pct set $c 失败" >&2; exit 1; }
@@ -52,9 +54,10 @@ case "$MODE" in
     for c in "$KODI" "$DISP"; do
       idx=$(pct config "$c" | sed -n "s/^mp\([0-9]*\): $DIR,.*/\1/p" | head -1)
       if [ -n "${idx:-}" ]; then
+        was_running=$(pct status "$c" | grep -c running || true)
         pct stop "$c" >/dev/null 2>&1 || true
         pct set "$c" -delete "mp$idx" && echo "LXC $c: 已移除 mp$idx"
-        pct start "$c" >/dev/null 2>&1 || true
+        [ "$was_running" = "1" ] && pct start "$c" >/dev/null 2>&1 || true
       else echo "LXC $c: 没有指向 $DIR 的挂载"; fi
     done;;
 esac

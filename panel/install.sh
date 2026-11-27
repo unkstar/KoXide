@@ -15,6 +15,9 @@ done
 [ "$(id -u)" = "0" ] || { echo "需要 root" >&2; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 
+echo "== 确保 koxide 组"
+getent group koxide >/dev/null || groupadd -g 1000 koxide 2>/dev/null || true
+
 echo "== 停止服务"
 if [ "$GRACEFUL" = "1" ] && [ -x "$PREFIX/bin/koxide-ctl" ]; then
   echo "-- 归还租约（graceful）"
@@ -22,19 +25,20 @@ if [ "$GRACEFUL" = "1" ] && [ -x "$PREFIX/bin/koxide-ctl" ]; then
   sleep 1
 fi
 systemctl stop koxide-agent 2>/dev/null || true
-systemctl stop panel-present 2>/dev/null || true
+systemctl stop panel-present panel-x-pipe panel-x-dma panel-xorg-present 2>/dev/null || true
 
 echo "== 备份旧文件到 /var/backups/koxide"
 BK=/var/backups/koxide/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$BK"
 [ -e "$PREFIX/lib/libpanelhook50.so" ] && cp -a "$PREFIX/lib/libpanelhook50.so" "$BK"/ 2>/dev/null || true
-for f in "$HERE"/bin/*; do b=$(basename "$f"); [ -e "$PREFIX/bin/$b" ] && cp -a "$PREFIX/bin/$b" "$BK"/ 2>/dev/null; done
+for f in "$HERE"/bin/*; do [ -e "$f" ] || continue; b=$(basename "$f"); [ -e "$PREFIX/bin/$b" ] && cp -a "$PREFIX/bin/$b" "$BK"/ 2>/dev/null; done
 
 echo "== 安装文件到 $PREFIX"
-mkdir -p "$PREFIX/bin" "$PREFIX/lib" /etc/systemd/system /etc/koxide /var/log/koxide
+mkdir -p "$PREFIX/bin" "$PREFIX/lib" /usr/share/koxide /etc/systemd/system /etc/koxide /var/log/koxide
 install -m 0755 "$HERE"/bin/* "$PREFIX/bin/"
 for f in "$HERE"/bin/*; do b=$(basename "$f"); [ -s "$PREFIX/bin/$b" ] || { echo "错误：empty after install: $b" >&2; exit 1; }; done
 install -m 0644 "$HERE"/lib/libkoxide-panel.so "$PREFIX/lib/libpanelhook50.so"
+[ -e "$HERE/assets/pm5544_4k.rgb.gz" ] && install -m 0644 "$HERE/assets/pm5544_4k.rgb.gz" /usr/share/koxide/
 [ -d "$HERE/units" ] && install -m 0644 "$HERE"/units/*.service /etc/systemd/system/
 
 echo "== 配置"
@@ -47,17 +51,14 @@ systemctl daemon-reload
 
 if [ "$RESTART" = "1" ]; then
   echo "== 清理遗留 presenter"
-  pkill -9 -f "wl-present" 2>/dev/null || true
-  pkill -9 -f "kx-xvfb" 2>/dev/null || true
-  pkill -9 -f "kx-xorg" 2>/dev/null || true
+  pkill -TERM -f "wl-present|kx-xvfb|kx-xorg" 2>/dev/null || true
   sleep 1
 
   echo "== 启动"
   if systemctl is-enabled koxide-agent >/dev/null 2>&1; then
     systemctl start koxide-agent
-  else
+  elif [ -f /etc/koxide/role ] && [ "$(cat /etc/koxide/role)" = "wayland" ]; then
     systemctl start panel-display 2>/dev/null || true
-    # 等待 sway 的 wayland socket，避免 presenter 抢跑后立刻退出
     for i in $(seq 1 40); do
       [ -S /tmp/xdg/wayland-1 ] && break
       sleep 0.5
@@ -65,11 +66,11 @@ if [ "$RESTART" = "1" ]; then
     if [ -S /tmp/xdg/wayland-1 ]; then
       systemctl start panel-present 2>/dev/null || true
     else
-      echo "警告：30 秒内未等到 /tmp/xdg/wayland-1，跳过 panel-present"
+      echo "警告：20 秒内未等到 /tmp/xdg/wayland-1，跳过 panel-present"
     fi
   fi
 fi
 
 echo "== 自检"
-"$PREFIX/bin/koxide-agent" doctor || true
+[ -x "$PREFIX/bin/koxide-agent" ] && "$PREFIX/bin/koxide-agent" doctor || true
 echo "安装完成；版本: $(cat "$HERE/VERSION" 2>/dev/null || echo unknown)"
