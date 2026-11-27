@@ -6,9 +6,9 @@
 #include <errno.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <signal.h>
 #include <time.h>
 #include <poll.h>
-#include <sys/time.h>
 #include <sys/mman.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -21,10 +21,15 @@
 /* 日志级别：0=error 1=warn 2=info 3=debug */
 static int g_log_level = 2;
 static const char *g_agent_name = "koxide-agent-wayland";
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_sig(int sig) { (void)sig; g_stop = 1; }
+
 static unsigned long now_ms_local(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+    return (unsigned long)(ts.tv_sec * 1000UL + ts.tv_nsec / 1000000UL);
 }
+
 static void kxlog(int lvl, const char *fmt, ...) {
     if (lvl > g_log_level) return;
     static const char *tag[] = { "E", "W", "I", "D" };
@@ -54,29 +59,53 @@ struct slot {
 static struct slot pool[POOL];
 static int idx = 0;
 static uint64_t g_frame_seq = 0;
+static int g_bg = 0;
+static uint32_t g_cur_lease_seq = 0;
+
+static void fs_reset(void) {
+    memset(&fs, 0, sizeof(fs));
+    for (int i = 0; i < 4; i++) fs.fd[i] = -1;
+}
+
+static void fs_close_extra_fds(int keep_idx) {
+    for (int i = 0; i < 4; i++) {
+        if (i == keep_idx) continue;
+        if (fs.fd[i] >= 0) { close(fs.fd[i]); fs.fd[i] = -1; }
+    }
+}
 
 static void on_frame(void *d, struct zwlr_export_dmabuf_frame_v1 *f,
                      uint32_t width, uint32_t height, uint32_t ox, uint32_t oy,
                      uint32_t bflags, uint32_t flags, uint32_t format,
                      uint32_t mh, uint32_t ml, uint32_t n) {
     (void)d; (void)f; (void)ox; (void)oy; (void)bflags; (void)flags;
-    memset(&fs, 0, sizeof(fs));
+    fs_reset();
     fs.width = width; fs.height = height; fs.format = format;
     fs.mod_hi = mh; fs.mod_lo = ml; fs.n = n;
 }
+
 static void on_object(void *d, struct zwlr_export_dmabuf_frame_v1 *f, uint32_t index,
                       int32_t fd, uint32_t size, uint32_t offset, uint32_t stride,
                       uint32_t plane_index) {
     (void)d; (void)f; (void)plane_index;
-    if (index < 4) { fs.fd[index] = fd; fs.size[index] = size; fs.offset[index] = offset; fs.stride[index] = stride; }
-    else close(fd);
+    if (index < 4) {
+        if (fs.fd[index] >= 0) close(fs.fd[index]);
+        fs.fd[index] = fd; fs.size[index] = size; fs.offset[index] = offset; fs.stride[index] = stride;
+    } else {
+        close(fd);
+    }
 }
+
 static void on_ready(void *d, struct zwlr_export_dmabuf_frame_v1 *f, uint32_t sh, uint32_t sl, uint32_t ns) {
-    (void)d; (void)f; (void)sh; (void)sl; (void)ns; fs.ready = 1;
+    (void)d; (void)f; (void)sh; (void)sl; (void)ns;
+    fs.ready = 1;
 }
+
 static void on_cancel(void *d, struct zwlr_export_dmabuf_frame_v1 *f, uint32_t reason) {
-    (void)d; (void)f; (void)reason; fs.ready = -1;
+    (void)d; (void)f; (void)reason;
+    fs.ready = -1;
 }
+
 static const struct zwlr_export_dmabuf_frame_v1_listener frame_listener = {
     .frame = on_frame, .object = on_object, .ready = on_ready, .cancel = on_cancel,
 };
@@ -91,109 +120,168 @@ static void registry_global(void *d, struct wl_registry *r, uint32_t name,
 }
 static const struct wl_registry_listener registry_listener = { .global = registry_global };
 
+static void send_pause_ack(int s, uint32_t req) {
+    struct kxp_pause_ack a; memset(&a, 0, sizeof(a));
+    a.panel_id = 0;
+    a.last_frame = (uint32_t)g_frame_seq;
+    a.accepted = 1;
+    (void)kxp_send(s, KXP_PAUSE_ACK, req, &a, sizeof(a), -1);
+}
+
+static int pause_is_switch(const uint8_t *pl, uint32_t len) {
+    if (len >= sizeof(struct kxp_pause_req)) {
+        struct kxp_pause_req pr;
+        memcpy(&pr, pl, sizeof(pr));
+        if (pr.reason == KXP_PAUSE_SWITCH) return 1;
+        if (pr.reason == KXP_PAUSE_BG) return 0;
+        return pr.timeout_ms > 0;
+    }
+    if (len >= 6) {
+        uint32_t tms = 0;
+        memcpy(&tms, pl + 2, sizeof(tms));
+        return tms > 0;
+    }
+    return 1;
+}
+
 static int kx_hello(void) {
     int s = kxp_connect(NULL);
     if (s < 0) return -1;
     struct kxp_hello hi; memset(&hi, 0, sizeof(hi));
-    hi.min_ver = 1; hi.max_ver = 1; hi.caps = KXP_CAP_TOUCH;
+    hi.min_ver = KXP_VERSION; hi.max_ver = KXP_VERSION;
+    hi.caps = KXP_CAP_SESSION_PRESERVING | KXP_CAP_TOUCH | KXP_CAP_HOT_SWITCH;
     kxp_setstr(&hi.name_len, hi.name, g_agent_name, sizeof(hi.name));
-    if (kxp_send(s, KXP_HELLO, 1, &hi, sizeof(hi), -1)) { fprintf(stderr, "hello send fail errno=%d\n", errno); close(s); return -1; }
-    uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
+    if (kxp_send(s, KXP_HELLO, 1, &hi, sizeof(hi), -1)) {
+        kxlog(0, "hello send fail errno=%d", errno);
+        close(s);
+        return -1;
+    }
+    uint8_t type = 0; uint32_t req = 0; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
     struct pollfd pf = { s, POLLIN, 0 };
-    if (poll(&pf, 1, 2000) <= 0) { fprintf(stderr, "hello poll timeout\n"); close(s); return -1; }
+    if (poll(&pf, 1, 2000) <= 0) { kxlog(0, "hello poll timeout"); close(s); return -1; }
     int hn = kxp_recv(s, &type, &req, pl, &len, NULL);
-    if (hn != 1 || type != KXP_HELLO_ACK) { fprintf(stderr, "hello recv=%d type=%d\n", hn, type); close(s); return -1; }
+    if (hn != 1 || type != KXP_HELLO_ACK) { kxlog(0, "hello recv=%d type=%u", hn, type); close(s); return -1; }
+    g_bg = 0;
     return s;
 }
 
-static int g_bg = 0;
-static int g_push_fd = -1;
-static uint32_t g_push_conn, g_push_crtc, g_push_seq;
-
-
+/* 待命阻塞等待 RESUME；返回 1=收到 RESUME，0=超时，-1=连接断开 */
 static int kx_poll_wait(int s, int ms) {
     unsigned long deadline = (ms > 0) ? now_ms_local() + (unsigned long)ms : 0;
-    for (;;) {
-        unsigned long now = now_ms_local();
-        if (ms > 0 && now >= deadline) return 0;
-        struct pollfd pf = { s, POLLIN, 0 };
-        int pr = poll(&pf, 1, (ms > 0) ? (int)(deadline - now) : -1);
-        if (pr < 0) return 0;
-        if (pr == 0) return 0;                 /* 超时 */
-        uint8_t t; uint32_t r; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl); int fd = -1;
-        int n = kxp_recv(s, &t, &r, pl, &len, &fd);
-        if (n == 0) return -1;                 /* 连接已断 */
-        if (n < 0) continue;                   /* 无消息，继续等 */
-        if (t == KXP_LEASE_GRANT && fd >= 0) {
-            struct kxp_lease_grant *g = (void *)pl;
-            g_push_fd = fd; g_push_conn = g->conn_id; g_push_crtc = g->crtc_id; g_push_seq = g->lease_seq;
-            fd = -1;   /* 交给主循环 */
-            return 2;
+    while (!g_stop) {
+        int wait = -1;
+        if (ms > 0) {
+            unsigned long now = now_ms_local();
+            if (now >= deadline) return 0;
+            wait = (int)(deadline - now);
         }
-        if (t == KXP_PING) kxp_send(s, KXP_PONG, r, NULL, 0, -1);
-        else if (t == KXP_PAUSE_REQ) {
-            struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = r; a.status = KXP_OK;
-            kxp_send(s, KXP_PAUSE_ACK, r, &a, sizeof(a), -1);
-            g_bg = 1;
-        } else if (t == KXP_RESUME) { g_bg = 0; return 1; }
-        if (fd >= 0) close(fd);
+        struct pollfd pf = { s, POLLIN, 0 };
+        int pr = poll(&pf, 1, wait);
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
+        if (pr == 0) return 0;
+        uint8_t t = 0; uint32_t r = 0; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
+        int n = kxp_recv(s, &t, &r, pl, &len, NULL);
+        if (n == 0) return -1;
+        if (n < 0) continue;
+        if (t == KXP_PING) (void)kxp_send(s, KXP_PONG, r, NULL, 0, -1);
+        else if (t == KXP_PAUSE_REQ) { send_pause_ack(s, r); g_bg = 1; }
+        else if (t == KXP_RESUME) { g_bg = 0; return 1; }
+        else if (t == KXP_LEASE_REVOKE) { g_bg = 1; }
     }
+    return 0;
 }
 
+/* 请求租约：返回 >=0 为 lease fd；-1 为 BUSY/后台待命；-2 为连接断开 */
 static int kx_lease(int s, uint32_t *conn, uint32_t *crtc, drmModeModeInfo *mode) {
     struct kxp_lease_req rq; memset(&rq, 0, sizeof(rq));
     rq.panel_id = 0; rq.backend_id = 1;
-    if (!g_bg && kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1)) return -1;
-    for (int i = 0; i < 40; i++) {
-        /* 安全重试：后台状态每 ~10 秒也尝试一次，避免租约空闲却无人申请 */
-        if (g_bg && (i % 5 == 4)) kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1);
+    if (kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1)) return -2;
+    for (int i = 0; i < 40 && !g_stop; i++) {
         struct pollfd pf = { s, POLLIN, 0 };
-        if (poll(&pf, 1, 2000) <= 0) return -1;
-        uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl); int fd = -1;
+        int pr = poll(&pf, 1, 2000);
+        if (pr < 0) { if (errno == EINTR) continue; return -2; }
+        if (pr == 0) return -1;
+        uint8_t type = 0; uint32_t req = 0; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
+        int fd = -1;
         int n = kxp_recv(s, &type, &req, pl, &len, &fd);
-        if (n <= 0) { fprintf(stderr, "lease recv=%d\n", n); return -1; }
+        if (n == 0) { if (fd >= 0) close(fd); return -2; }
+        if (n < 0) { if (fd >= 0) close(fd); continue; }
         if (type == KXP_PAUSE_REQ) {
-            struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;
-            kxp_send(s, KXP_PAUSE_ACK, req, &a, sizeof(a), -1);
+            if (fd >= 0) close(fd);
+            send_pause_ack(s, req);
             g_bg = 1;
             kxlog(2, "PAUSE: 进入后台");
             continue;
         }
-        if (type == KXP_RESUME) { g_bg = 0; kxlog(2, "RESUME: 回前台，立即申请"); kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1); continue; }
-        if (type == KXP_PANEL_INFO) continue;
-        if (type == KXP_NACK) { struct kxp_nack *nk = (void *)pl; fprintf(stderr, "lease nack err=%u\n", nk->error); return -1; }
-        if (type == KXP_LEASE_GRANT && fd >= 0) {
-            struct kxp_lease_grant *g = (void *)pl;
-            *conn = g->conn_id; *crtc = g->crtc_id;
+        if (type == KXP_RESUME) {
+            if (fd >= 0) close(fd);
+            g_bg = 0;
+            kxlog(2, "RESUME: 回前台，立即申请");
+            if (kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1)) return -2;
+            continue;
+        }
+        if (type == KXP_PANEL_INFO) { if (fd >= 0) close(fd); continue; }
+        if (type == KXP_NACK) {
+            if (fd >= 0) close(fd);
+            uint16_t err = KXP_BUSY;
+            if (len >= 6) memcpy(&err, pl + 4, sizeof(err));
+            kxlog(2, "lease nack err=%u (standby)", err);
+            g_bg = 1;
+            return -1;
+        }
+        if (type == KXP_LEASE_GRANT && len >= sizeof(struct kxp_lease_grant) && fd >= 0) {
+            struct kxp_lease_grant g;
+            memcpy(&g, pl, sizeof(g));
+            *conn = g.conn_id; *crtc = g.crtc_id;
+            g_cur_lease_seq = g.lease_seq;
             drmModeConnectorPtr c = drmModeGetConnector(fd, *conn);
             if (!c || !c->count_modes) { if (c) drmModeFreeConnector(c); close(fd); return -1; }
-            *mode = c->modes[g->mode_index < (uint32_t)c->count_modes ? g->mode_index : 0];
+            *mode = c->modes[g.mode_index < (uint32_t)c->count_modes ? g.mode_index : 0];
             drmModeFreeConnector(c);
-            kxlog(2, "lease fd=%d crtc=%u %dx%d seq=%u", fd, *crtc, mode->hdisplay, mode->vdisplay, g->lease_seq);
+            g_bg = 0;
+            kxlog(2, "lease fd=%d crtc=%u %dx%d seq=%u mode_idx=%u",
+                  fd, *crtc, mode->hdisplay, mode->vdisplay, g.lease_seq, g.mode_index);
             return fd;
         }
-        if (type == KXP_PING) kxp_send(s, KXP_PONG, req, NULL, 0, -1);
+        if (fd >= 0) close(fd);
+        if (type == KXP_PING) (void)kxp_send(s, KXP_PONG, req, NULL, 0, -1);
     }
     return -1;
 }
 
+/* 返回 0 正常，-1 连接已断；若租约被撤销或收到切换 PAUSE，置 *revoked = 1 */
 static int kx_poll(int s, int *revoked) {
     for (;;) {
-        uint8_t type; uint32_t req; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
+        uint8_t type = 0; uint32_t req = 0; uint8_t pl[KXP_MAX_PAYLOAD]; uint32_t len = sizeof(pl);
         int n = kxp_recv(s, &type, &req, pl, &len, NULL);
         if (n < 0) return 0;
-        if (n == 0) { *revoked = 1; return 0; }
+        if (n == 0) { *revoked = 1; return -1; }
         switch (type) {
-        case KXP_PAUSE_REQ: {
-            struct kxp_pause_ack a; memset(&a, 0, sizeof(a));
-            a.last_frame = (uint32_t)g_frame_seq; a.accepted = 1;
-            kxp_send(s, KXP_PAUSE_ACK, req, &a, sizeof(a), -1);
+        case KXP_PAUSE_REQ:
+            send_pause_ack(s, req);
+            g_bg = 1;
             kxlog(2, "paused at frame %llu", (unsigned long long)g_frame_seq);
+            if (pause_is_switch(pl, len)) *revoked = 1;
             break;
-        }
-        case KXP_LEASE_REVOKE: *revoked = 1; break;
-        case KXP_PING: kxp_send(s, KXP_PONG, req, NULL, 0, -1); break;
-        default: break;
+        case KXP_LEASE_REVOKE:
+            g_bg = 1;
+            *revoked = 1;
+            break;
+        case KXP_OSD_SHOW:
+            if (len >= 7) {
+                struct kxp_osd o; memset(&o, 0, sizeof(o));
+                memcpy(&o, pl, len < sizeof(o) ? len : sizeof(o));
+                char txt[64];
+                size_t tl = o.text_len < sizeof(txt) - 1 ? o.text_len : sizeof(txt) - 1;
+                memcpy(txt, o.text, tl); txt[tl] = 0;
+                if (txt[0]) osd_show(txt, (int)(o.duration_ms ? o.duration_ms : 3000));
+            }
+            break;
+        case KXP_PING:
+            (void)kxp_send(s, KXP_PONG, req, NULL, 0, -1);
+            break;
+        default:
+            break;
         }
     }
 }
@@ -206,39 +294,43 @@ static void on_page_flip(int fd, unsigned int seq, unsigned int tv_sec, unsigned
 }
 
 /* 等上一帧的 flip 完成事件（vsync 节奏）；同时处理租约 socket */
-static int wait_flip(int drmfd, int sock, int timeout_ms, int *revoked) {
-    struct timeval t0, now;
-    gettimeofday(&t0, NULL);
+static int wait_flip(int drmfd, int sock, int timeout_ms, int *revoked, int *disconnected) {
+    unsigned long t0 = now_ms_local();
     for (;;) {
+        if (g_stop) { *revoked = 1; return -1; }
         struct pollfd pf[2];
         pf[0].fd = drmfd; pf[0].events = POLLIN; pf[0].revents = 0;
         pf[1].fd = sock;  pf[1].events = POLLIN; pf[1].revents = 0;
         int n = poll(pf, 2, 20);
         if (n < 0) { if (errno == EINTR) continue; return -1; }
-        if (pf[1].revents & POLLIN) { kx_poll(sock, revoked); if (*revoked) return -1; }
+        if (pf[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (kx_poll(sock, revoked) < 0 && disconnected) *disconnected = 1;
+            if (*revoked) return -1;
+        }
         if (pf[0].revents & POLLIN) {
-            drmEventContext ev;
-            memset(&ev, 0, sizeof(ev));
+            drmEventContext ev; memset(&ev, 0, sizeof(ev));
             ev.version = DRM_EVENT_CONTEXT_VERSION;
             ev.page_flip_handler = on_page_flip;
-            if (drmHandleEvent(drmfd, &ev) != 0) return -2;  /* 事件处理失败不致命，继续下一帧 */
+            if (drmHandleEvent(drmfd, &ev) != 0) return -2;
             if (g_flip_done) { g_flip_done = 0; return 0; }
         }
-        gettimeofday(&now, NULL);
-        long ms = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_usec - t0.tv_usec) / 1000;
-        if (ms > timeout_ms) return -2;
+        if (now_ms_local() - t0 > (unsigned long)timeout_ms) return -2;
     }
 }
 
 static void slot_release(int drmfd, struct slot *s) {
     if (s->fr) { zwlr_export_dmabuf_frame_v1_destroy(s->fr); s->fr = NULL; }
-    if (s->fb) { drmModeRmFB(drmfd, s->fb); s->fb = 0; }
-    if (s->handle) { struct drm_gem_close gc = { .handle = s->handle }; drmIoctl(drmfd, DRM_IOCTL_GEM_CLOSE, &gc); s->handle = 0; }
+    if (s->fb && drmfd >= 0) { drmModeRmFB(drmfd, s->fb); s->fb = 0; }
+    if (s->handle && drmfd >= 0) {
+        struct drm_gem_close gc = { .handle = s->handle };
+        drmIoctl(drmfd, DRM_IOCTL_GEM_CLOSE, &gc);
+        s->handle = 0;
+    }
     if (s->fd >= 0) { close(s->fd); s->fd = -1; }
     s->used = 0;
 }
 
-static drmModeModeInfo pick_mode(int fd, uint32_t conn, int w, int h) {
+static drmModeModeInfo pick_mode(int fd, uint32_t conn, uint32_t w, uint32_t h) {
     drmModeConnectorPtr c = drmModeGetConnector(fd, conn);
     drmModeModeInfo best; memset(&best, 0, sizeof(best));
     if (c) {
@@ -251,62 +343,66 @@ static drmModeModeInfo pick_mode(int fd, uint32_t conn, int w, int h) {
 }
 
 int main(int argc, char **argv) {
+    signal(SIGTERM, on_sig);
+    signal(SIGINT, on_sig);
+    signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+
     int fps = 30;
     int probe_static = 0;
     int probe_solid = 0;
-
     int no_flip_event = 0;
+    int max_seconds = 0;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--fps") && i + 1 < argc) { fps = atoi(argv[++i]); if (fps < 1) fps = 1; if (fps > 240) fps = 240; }
-        else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) { g_log_level = atoi(argv[++i]); if (g_log_level < 0) g_log_level = 0; if (g_log_level > 3) g_log_level = 3; }
-        else if (!strcmp(argv[i], "--probe-static")) probe_static = 1;
+        if (!strcmp(argv[i], "--fps") && i + 1 < argc) {
+            fps = atoi(argv[++i]); if (fps < 1) fps = 1; if (fps > 240) fps = 240;
+        } else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
+            max_seconds = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) {
+            g_log_level = atoi(argv[++i]); if (g_log_level < 0) g_log_level = 0; if (g_log_level > 3) g_log_level = 3;
+        } else if (!strcmp(argv[i], "--probe-static")) probe_static = 1;
         else if (!strcmp(argv[i], "--probe-solid")) probe_solid = 1;
         else if (!strcmp(argv[i], "--name") && i + 1 < argc) g_agent_name = argv[++i];
         else if (!strcmp(argv[i], "--no-flip-event")) no_flip_event = 1;
     }
+    (void)max_seconds; /* 常驻运行，接受 --seconds 参数以兼容旧脚本 */
     int frame_us = 1000000 / fps;
     for (int i = 0; i < POOL; i++) pool[i].fd = -1;
 
     struct wl_display *wl = wl_display_connect(NULL);
-    if (!wl) { fprintf(stderr, "wayland connect failed\n"); return 1; }
+    if (!wl) { kxlog(0, "wayland connect failed"); return 1; }
     struct wl_registry *reg = wl_display_get_registry(wl);
     wl_registry_add_listener(reg, &registry_listener, NULL);
     wl_display_roundtrip(wl);
     wl_display_roundtrip(wl);
-    if (!manager || !output) { fprintf(stderr, "missing manager/output\n"); return 1; }
+    if (!manager || !output) { kxlog(0, "missing manager/output"); return 1; }
     osd_init(wl, output);
 
     int s = kx_hello();
-    for (;;) {
+    while (!g_stop) {
         if (s < 0) { s = kx_hello(); if (s < 0) { sleep(1); continue; } }
-        uint32_t conn = 0, crtc = 0; drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
-        if (g_push_fd >= 0) {
-            /* 垫片主动推送的租约：直接使用 */
-            int drmfd = g_push_fd; g_push_fd = -1; conn = g_push_conn; crtc = g_push_crtc;
-            drmModeConnectorPtr c = drmModeGetConnector(drmfd, conn);
-            if (c && c->count_modes) mode = c->modes[0];
-            if (c) drmModeFreeConnector(c);
-            kxlog(2, "lease fd=%d (pushed) crtc=%u %dx%d seq=%u", drmfd, crtc, mode.hdisplay, mode.vdisplay, g_push_seq);
-            goto have_lease;
+
+        if (g_bg) {
+            int wr = kx_poll_wait(s, 30000);
+            if (wr < 0) { close(s); s = -1; continue; }
         }
+
+        uint32_t conn = 0, crtc = 0; drmModeModeInfo mode; memset(&mode, 0, sizeof(mode));
         int drmfd = kx_lease(s, &conn, &crtc, &mode);
-        have_lease:
+        if (drmfd == -2) { close(s); s = -1; sleep(1); continue; }
         if (drmfd < 0) {
-            int wr = kx_poll_wait(s, -1);
-            kxlog(2, "standby wait=%d errno=%d", wr, errno);
+            int wr = kx_poll_wait(s, 30000);
+            kxlog(3, "standby wait=%d", wr);
             if (wr < 0) { close(s); s = -1; }
             continue;
-        }  /* 保持连接，等待租约（NACK 后仍保持注册） */
+        }
 
-
+        int disconnected = 0;
         if (probe_solid) {
             uint32_t h = 0, pitch = 0, fbs = 0; uint64_t size = 0;
             int rc1 = drmModeCreateDumbBuffer(drmfd, mode.hdisplay, mode.vdisplay, 32, 0, &h, &pitch, &size);
-            if (rc1) kxlog(0, "probe-solid dumb rc=%d errno=%d", rc1, errno);
             int rc2 = rc1 ? -1 : drmModeAddFB(drmfd, mode.hdisplay, mode.vdisplay, 24, 32, pitch, h, &fbs);
-            if (!rc1 && rc2) kxlog(0, "probe-solid addfb rc=%d errno=%d", rc2, errno);
             if (rc1 == 0 && rc2 == 0) {
                 uint64_t off = 0; void *map = NULL;
                 if (drmModeMapDumbBuffer(drmfd, h, &off) == 0)
@@ -325,43 +421,61 @@ int main(int argc, char **argv) {
                         }
                     }
                     drmModeSetCrtc(drmfd, crtc, fbs, 0, 0, &conn, 1, &mode);
-                    kxlog(2, "probe-solid: fb=%u flipping at %d fps event=%d", fbs, fps, !no_flip_event);
                     int srev = 0;
                     unsigned long long n = 0, errs = 0; unsigned long t0 = now_ms_local();
-                    while (!srev) {
+                    while (!srev && !g_stop) {
                         osd_tick();
-                        if (kx_poll(s, &srev) == 0 && srev) break;
+                        if (kx_poll(s, &srev) < 0) { disconnected = 1; break; }
+                        if (srev) break;
                         int pr = drmModePageFlip(drmfd, crtc, fbs, no_flip_event ? 0 : DRM_MODE_PAGE_FLIP_EVENT, NULL);
                         if (pr == 0) {
                             if (!no_flip_event) {
-                                int w = wait_flip(drmfd, s, 200, &srev);
+                                int w = wait_flip(drmfd, s, 200, &srev, &disconnected);
                                 if (w == -1) break;
-                                if (w == -2) { errs++; kxlog(1, "solid flip wait timeout"); }
+                                if (w == -2) errs++;
                             }
-                        } else { errs++; kxlog(0, "solid PageFlip rc=%d errno=%d", pr, errno); }
+                        } else { errs++; }
                         n++;
                         unsigned long el = now_ms_local() - t0;
-                        if (el >= 5000) { kxlog(2, "solid flips=%llu errs=%llu in %lums (%.1f fps)", n, errs, el, n * 1000.0 / (double)el); n = 0; errs = 0; t0 = now_ms_local(); }
-                        if (no_flip_event) usleep(frame_us);
+                        if (el >= 5000) {
+                            kxlog(2, "solid flips=%llu errs=%llu in %lums (%.1f fps)", n, errs, el, n * 1000.0 / (double)el);
+                            n = 0; errs = 0; t0 = now_ms_local();
+                        }
+                        if (no_flip_event) usleep((useconds_t)frame_us);
                     }
+                    munmap(map, (size_t)pitch * mode.vdisplay);
                 }
+                drmModeRmFB(drmfd, fbs);
             }
+            close(drmfd);
             break;
         }
+
         int first = 1, revoked = 0, flip_pending = 0;
         unsigned long long stat_flips = 0, stat_errs = 0;
         unsigned long stat_t0 = now_ms_local();
-        while (!revoked) {
+        while (!revoked && !g_stop) {
             osd_tick();
-            if (kx_poll(s, &revoked) == 0 && revoked) break;
-            memset(&fs, 0, sizeof(fs));
+            if (kx_poll(s, &revoked) < 0) { disconnected = 1; break; }
+            if (revoked) break;
+
+            fs_reset();
             struct zwlr_export_dmabuf_frame_v1 *fr = zwlr_export_dmabuf_manager_v1_capture_output(manager, 0, output);
             zwlr_export_dmabuf_frame_v1_add_listener(fr, &frame_listener, NULL);
-            while (fs.ready == 0) {
+            while (fs.ready == 0 && !g_stop) {
                 if (wl_display_dispatch(wl) < 0) { revoked = 1; break; }
             }
-            if (revoked) { zwlr_export_dmabuf_frame_v1_destroy(fr); break; }
-            if (fs.ready < 0 || fs.n < 1 || fs.fd[0] < 0) { zwlr_export_dmabuf_frame_v1_destroy(fr); continue; }
+            if (revoked || g_stop) {
+                fs_close_extra_fds(-1);
+                zwlr_export_dmabuf_frame_v1_destroy(fr);
+                break;
+            }
+            if (fs.ready < 0 || fs.n < 1 || fs.fd[0] < 0) {
+                fs_close_extra_fds(-1);
+                zwlr_export_dmabuf_frame_v1_destroy(fr);
+                continue;
+            }
+            fs_close_extra_fds(0); /* 仅保留单平面 fd[0]，关闭任何多余平面 fd */
 
             struct slot *sl = &pool[idx];
             slot_release(drmfd, sl);
@@ -377,99 +491,119 @@ int main(int argc, char **argv) {
             uint64_t mod = ((uint64_t)fs.mod_hi << 32) | fs.mod_lo;
             uint32_t fb = 0; int rc;
             if (mod == 0) rc = drmModeAddFB2(drmfd, fs.width, fs.height, fs.format, hs, ps, os, &fb, 0);
-            else { uint64_t mods[4] = { mod, 0, 0, 0 };
-                   rc = drmModeAddFB2WithModifiers(drmfd, fs.width, fs.height, fs.format, hs, ps, os, mods, &fb, DRM_MODE_FB_MODIFIERS); }
-            if (rc) { zwlr_export_dmabuf_frame_v1_destroy(fr); close(fs.fd[0]); usleep(300000); continue; }
+            else {
+                uint64_t mods[4] = { mod, 0, 0, 0 };
+                rc = drmModeAddFB2WithModifiers(drmfd, fs.width, fs.height, fs.format, hs, ps, os, mods, &fb, DRM_MODE_FB_MODIFIERS);
+            }
+            if (rc) {
+                struct drm_gem_close gc = { .handle = handle };
+                drmIoctl(drmfd, DRM_IOCTL_GEM_CLOSE, &gc);
+                zwlr_export_dmabuf_frame_v1_destroy(fr); close(fs.fd[0]); usleep(300000); continue;
+            }
 
             sl->fr = fr; sl->handle = handle; sl->fb = fb; sl->fd = fs.fd[0]; sl->used = 1;
-            int krc;
+            int krc = 0, kerr = 0;
             if (first) {
                 krc = drmModeSetCrtc(drmfd, crtc, fb, 0, 0, &conn, 1, &mode);
+                kerr = errno;
                 if (krc == 0) {
                     first = 0;
                     g_frame_seq++;
                     struct kxp_first fst; memset(&fst, 0, sizeof(fst));
-                    fst.lease_seq = 0; fst.frame_seq = (uint32_t)g_frame_seq;
-                    kxp_send(s, KXP_FIRST_FRAME, 3, &fst, sizeof(fst), -1);
+                    fst.panel_id = 0; fst.lease_seq = g_cur_lease_seq; fst.frame_seq = (uint32_t)g_frame_seq;
+                    (void)kxp_send(s, KXP_FIRST_FRAME, 3, &fst, sizeof(fst), -1);
                     kxlog(2, "SetCrtc ok fb=%u", fb);
-                    osd_show(3000);
-                } else kxlog(0, "SetCrtc failed rc=%d errno=%d", krc, errno);
+                    char osd_txt[64];
+                    snprintf(osd_txt, sizeof(osd_txt), "INPUT: %s", g_agent_name);
+                    osd_show(osd_txt, 3000);
+                } else {
+                    kxlog(0, "SetCrtc failed rc=%d errno=%d", krc, kerr);
+                }
             } else {
-                /* 双缓冲流水：先把上一帧的完成事件收掉，再提交这一帧；
-                   抓帧与上一帧的扫描输出重叠，避免每帧丢一个 vblank */
                 if (flip_pending) {
-                    int w = wait_flip(drmfd, s, 200, &revoked);
+                    int w = wait_flip(drmfd, s, 200, &revoked, &disconnected);
                     if (w == -1) break;
                     if (w == -2) kxlog(1, "flip wait timeout frame=%llu", (unsigned long long)g_frame_seq);
                     flip_pending = 0;
                 }
                 krc = drmModePageFlip(drmfd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
+                kerr = errno;
                 if (krc == 0) {
                     g_frame_seq++;
                     flip_pending = 1;
-                } else if (errno == EBUSY) {
+                } else if (kerr == EBUSY) {
                     int rv = 0;
-                    wait_flip(drmfd, s, 100, &rv);
-                    if (rv) break;
+                    wait_flip(drmfd, s, 100, &rv, &disconnected);
+                    if (rv) { revoked = 1; break; }
                     krc = drmModePageFlip(drmfd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
+                    kerr = errno;
                     if (krc == 0) { g_frame_seq++; flip_pending = 1; }
-                } else {
-                    kxlog(0, "PageFlip failed rc=%d errno=%d frame=%llu", krc, errno, (unsigned long long)g_frame_seq);
+                }
+                if (krc != 0) {
+                    kxlog(0, "PageFlip failed rc=%d errno=%d frame=%llu", krc, kerr, (unsigned long long)g_frame_seq);
                 }
             }
-            if (probe_static) {
+
+            if (probe_static && krc == 0) {
                 uint32_t fixed_fb = fb;
                 unsigned long long n = 0, errs = 0;
                 unsigned long t0 = now_ms_local();
-                kxlog(2, "probe-static: flipping fixed fb=%u", fixed_fb);
-                while (!revoked) {
+                while (!revoked && !g_stop) {
                     osd_tick();
-                    if (kx_poll(s, &revoked) == 0 && revoked) break;
+                    if (kx_poll(s, &revoked) < 0) { disconnected = 1; break; }
+                    if (revoked) break;
                     int pr2 = drmModePageFlip(drmfd, crtc, fixed_fb, DRM_MODE_PAGE_FLIP_EVENT, NULL);
                     if (pr2 == 0) {
-                        int w = wait_flip(drmfd, s, 200, &revoked);
+                        int w = wait_flip(drmfd, s, 200, &revoked, &disconnected);
                         if (w == -1) break;
-                        if (w == -2) { errs++; kxlog(1, "probe flip wait timeout"); }
+                        if (w == -2) errs++;
                     } else {
                         errs++;
-                        kxlog(0, "probe PageFlip rc=%d errno=%d", pr2, errno);
-                        int rv = 0; wait_flip(drmfd, s, 100, &rv);
+                        int rv = 0; wait_flip(drmfd, s, 100, &rv, &disconnected);
+                        if (rv) break;
                     }
                     n++;
                     unsigned long el = now_ms_local() - t0;
                     if (el >= 5000) {
-                        kxlog(2, "probe flips=%llu errs=%llu in %lums (%.1f fps)",
-                              n, errs, el, n * 1000.0 / (double)el);
+                        kxlog(2, "probe flips=%llu errs=%llu in %lums (%.1f fps)", n, errs, el, n * 1000.0 / (double)el);
                         n = 0; errs = 0; t0 = now_ms_local();
                     }
-                    usleep(frame_us);
+                    usleep((useconds_t)frame_us);
                 }
                 break;
             }
-            if (krc != 0 && errno == EBUSY) { int rv = 0; wait_flip(drmfd, s, 100, &rv); if (rv) break; idx = (idx + 1) % POOL; continue; }
+
+            if (krc != 0 && kerr == EBUSY) {
+                stat_errs++;
+                int rv = 0; wait_flip(drmfd, s, 100, &rv, &disconnected);
+                if (rv) break;
+                idx = (idx + 1) % POOL;
+                continue;
+            }
             if (krc != 0) {
+                stat_errs++;
                 kxlog(1, "lease lost, re-acquiring");
-                for (int k = 0; k < POOL; k++) { slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
-                close(drmfd); drmfd = -1;
                 break;
             }
             stat_flips++;
-            if (krc != 0) stat_errs++;
-            {
-                unsigned long el = now_ms_local() - stat_t0;
-                if (el >= 30000) {
-                    kxlog(2, "stats flips=%llu errs=%llu in %lums (%.1f fps)",
-                          stat_flips, stat_errs, el, stat_flips * 1000.0 / (double)el);
-                    stat_flips = 0; stat_errs = 0; stat_t0 = now_ms_local();
-                }
+            unsigned long el = now_ms_local() - stat_t0;
+            if (el >= 30000UL) {
+                kxlog(2, "stats flips=%llu errs=%llu in %lums (%.1f fps)",
+                      stat_flips, stat_errs, el, stat_flips * 1000.0 / (double)el);
+                stat_flips = 0; stat_errs = 0; stat_t0 = now_ms_local();
             }
             idx = (idx + 1) % POOL;
-            if (frame_us > 16666) usleep(frame_us);
+            if (frame_us > 16666) usleep((useconds_t)frame_us);
         }
-        for (int k = 0; k < POOL; k++) { if (drmfd >= 0) slot_release(drmfd, &pool[k]); pool[k].fr = NULL; }
+
+        for (int k = 0; k < POOL; k++) slot_release(drmfd, &pool[k]);
         if (drmfd >= 0) { close(drmfd); drmfd = -1; }
-        /* 不关闭 s：控制连接与进程同生命周期，让出租约不等于下线 */
-        usleep(200000);
+        if (disconnected) { close(s); s = -1; }
+        usleep(100000);
     }
+
+    if (s >= 0) close(s);
+    wl_registry_destroy(reg);
+    wl_display_disconnect(wl);
     return 0;
 }
