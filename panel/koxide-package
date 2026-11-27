@@ -29,7 +29,7 @@ done
 [ -s "$FROM/libkoxide-panel.so" ] && install -m 0644 "$FROM/libkoxide-panel.so" "$STAGE/lib/" || { echo "  错误：垫片缺失或为空" >&2; exit 1; }
 
 echo "== 收集脚本/单元/素材/文档"
-for s in koxide-agent panel-x-backend panel-display.sh panel-present.sh xvfb-run.sh kiosk-x.sh koxide-selftest koxide-bench; do
+for s in koxide-agent panel-x-backend panel-display.sh panel-present.sh xvfb-run.sh kiosk-x.sh koxide-selftest koxide-regression koxide-bench; do
   [ -e "$REPO/panel/$s" ] && install -m 0755 "$REPO/panel/$s" "$STAGE/bin/$s"
 done
 [ -e "$REPO/panel/install.sh" ] && install -m 0755 "$REPO/panel/install.sh" "$STAGE/install.sh"

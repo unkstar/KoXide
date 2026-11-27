@@ -28,7 +28,7 @@
 - [x] 3.6 面板模式按帧尺寸匹配（`pick_mode`），不再固定 `modes[0]`。
 - [x] 3.7 协商切换：实现 `PAUSE` / `REVOKE` / `GRANT` / `RESUME`，验证会话保持型后端互切且 Xvfb/sway 不重启。
 - [x] 3.8 会话丢失型切换：`xorg+lease` 与其他后端之间的切换确认流程与 Xorg 重建。
-- [ ] 3.9 切换期间的主屏回归、触摸不中断、超时与失败回退的自动化用例。
+- [x] 3.9 切换期间的主屏回归、触摸不中断、超时与失败回退的自动化用例。（`panel/koxide-regression` 在 PVE 实机跑通 `PASS=34 FAIL=0`：覆盖主屏 `DP-2 3840×2160`/Kodi PID 全程不变、T2/T4/T8、双向热切换零泄漏、F8 并发串行化、F1a/F1b 超时标 `[invalid]`+no-signal 自动回退、F4 PAUSE 超时强制收回、F7 崩溃自动接管且跳过 `[invalid]`、触摸宿主 PID 与容器 9500 不中断及白名单拦截）
 - [ ] 3.10 端到端延迟测量（触摸 → 画面）与各后端性能基线纳入验收。
 - [x] 3.11 切源角标：`OSD_SHOW` 与各后端（X11 覆盖窗口 / layer-shell）实现，默认 3 s。
 - [x] 3.12 待机画面：垫片绘制 PM5544 测试卡，无可用源时自动进入。
@@ -65,3 +65,7 @@
   - `kx-xinject.c` / `wl-inject.c`：精确逗号分隔 IP 白名单（拦截子串绕过）、`wl-inject` 对齐 `16384×9600` 硬件量程；
   - `koxide-setup.c` / `koxide-check.c`：自动发现 DRM 卡、EDID `>=128`、多屏排重 CRTC、监听全部键盘 `eventX`、原子写配置；
   - 同步 211 实机 systemd 单元、`panel-x-backend`、`xvfb-run.sh`、宿主 `panel-touch.py` 及 Kodi 插件报错与非会话保持提示、`strings.po`；完成 `koxide-0.9.2.tar.gz` 打包验证（勾选 3.19）。
+- **任务 3.9 闭环（同日）**：
+  - 垫片补齐切源事务超时与自动回退状态机：`pause_timeout_ms`（默认 3s）、`grant_timeout_ms`（默认 10s）、`no_signal_ms`（默认 5s）、并发切换串行化（`F8 -> NACK/BUSY`）、目标无响应/不出首帧超时自动标记 `invalid` + 待机面绘制 `INPUT: <name> - NO SIGNAL` + 自动回退原源、`broadcast_resume()` 跳过 `invalid` 源、手动切源清除 `invalid`；
+  - `koxide-ctl` 新增 `[invalid]` 标记展示与 `switch <agent> --wait <sec>`；`kx-fake-agent` 新增 `--first-frame` / `--ignore-resume` 测试模式；
+  - 新增宿主自动化回归套件 `panel/koxide-regression` 并在 AIO-PVE + LXC 200/211/212 实机跑出 `PASS=34 FAIL=0`（勾选 3.9）。

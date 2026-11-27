@@ -47,8 +47,11 @@
 | `secondary_panel` | 连接器名，如 `HDMI-A-1` | 要接管的面板 |
 | `main_panel` | 连接器名，如 `DP-2` | 主屏；为空表示自动识别 |
 | `panel_mode` | `auto` / 固定分辨率 | 面板模式选择 |
-| `osd_ms` | 毫秒 | 切换时左上角提示持续时长 |
+| `osd_ms` | 毫秒 | 切换时右上角提示持续时长（默认 `3000`） |
 | `capture_fps` | 1–240 | 抓帧目标帧率 |
+| `pause_timeout_ms` | 毫秒 | 切源等待旧源 `PAUSE_ACK` 超时（默认 `3000`） |
+| `grant_timeout_ms` | 毫秒 | 切源等待目标首帧确认超时（默认 `10000`） |
+| `no_signal_ms` | 毫秒 | 切源超时显示 `NO SIGNAL` 后回退原源的停留时长（默认 `5000`） |
 | `backend` | `wayland` / `xvfb+pipe` / `xvfb+dma` / `xorg+lease` | 显示容器该起哪个后端（`koxide-agent` 使用；也兼容简写 `xvfb`/`pipe`/`dma`/`xorg`） |
 
 容器角色文件 `/etc/koxide/role`：
@@ -75,9 +78,9 @@
 ### koxide-ctl（在 Kodi 容器内）
 
 ```bash
-koxide-ctl status            # 面板模式、租约状态、holder、agent 列表
-koxide-ctl switch <agent>    # 切换到指定 agent；目标掉线时排队 15 秒
-koxide-ctl revoke            # 归还租约（垫片显示待机画面）
+koxide-ctl status                      # 面板模式、租约状态、holder、agent 列表（含 [non-preserving]/[invalid]）
+koxide-ctl switch <agent> [--wait N]   # 切换到指定 agent；可选等待最多 N 秒确认上屏
+koxide-ctl revoke                      # 归还租约（垫片显示待机画面）
 ```
 
 `status` 里几个字段：
@@ -115,10 +118,11 @@ panel-x-backend status          # 三个单元的状态
 
 它会 `enable --now` 选中的单元、`disable --now` 其余两个，所以重启后只自动拉起一个。
 
-### 探针工具
+### 探针与回归工具
 
 | 工具 | 用途 | 状态 |
 |---|---|---|
+| `koxide-regression`（PVE 宿主） | 全链路自动化回归（主屏回归、触摸不中断、T2/T4/T8、F1/F4/F7/F8 超时回退与零泄漏） | 可用（实机 `PASS=34 FAIL=0`） |
 | `kx-fpsprobe --display :99` | 用 XDamage 统计某个 X display 的更新频率 | 可用（反映客户端 damage 率） |
 | `kx-vblank --crtc 504` | 统计 CRTC vblank 频率 | 实验性，非 master fd 上取不到数据 |
 

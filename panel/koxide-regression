@@ -1,0 +1,340 @@
+#!/bin/bash
+# koxide-regression — Task 3.9 自动化回归套件（在 PVE 宿主机运行）
+# 覆盖：
+#   1) 切换/异常期间的主屏回归（DP-2 连接状态、enabled、mode 与 Kodi PID 全程不中断）
+#   2) 协议状态机与健壮性（T2 租约竞争、T4 非法目标拒绝、T8 同名去重不踢 holder、双向热切换零泄漏）
+#   3) 超时与失败回退（F8 并发切换串行化、F1a 目标不响应 RESUME 超时+invalid+自动回退、
+#      F1b 目标拿到租约不出首帧超时+撤销+invalid+自动回退、F4 PAUSE 超时强制收回、F7 holder 崩溃自动接管跳过 invalid）
+#   4) 触摸连续性与安全白名单校验（宿主 panel-touch PID 不断、容器 9500 监听存活、白名单防子串绕过）
+set -u
+
+KODI_CT=${KOXIDE_KODI:-200}
+X_CT=${KOXIDE_X:-211}
+WL_CT=${KOXIDE_WL:-212}
+MAIN_CONN=${KOXIDE_MAIN_CONN:-DP-2}
+
+PASS=0
+FAIL=0
+FAKE_PIDS=""
+
+ok()  { echo "PASS  $*"; PASS=$((PASS + 1)); }
+bad() { echo "FAIL  $*"; FAIL=$((FAIL + 1)); }
+sec() { echo; echo "========== $* =========="; }
+
+ctl() { pct exec "$KODI_CT" -- /usr/local/bin/koxide-ctl "$@"; }
+
+status_raw() { ctl status 2>/dev/null; }
+holder_of()  { status_raw | sed -n 's/^holder *: *//p' | head -1 | sed 's/ *\[.*$//'; }
+
+# 读取宿主机主屏 DRM sysfs 状态 + Kodi 主进程 PID
+main_drm_dir() {
+  for d in /sys/class/drm/card*-"$MAIN_CONN"; do
+    [ -d "$d" ] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
+main_snapshot() {
+  local d
+  d=$(main_drm_dir) || { echo "MISSING"; return 1; }
+  local st en md pid
+  st=$(cat "$d/status" 2>/dev/null || echo "?")
+  en=$(cat "$d/enabled" 2>/dev/null || echo "?")
+  md=$(head -1 "$d/modes" 2>/dev/null || echo "?")
+  pid=$(pct exec "$KODI_CT" -- pgrep -x kodi.bin | head -1)
+  echo "status=$st enabled=$en mode=$md kodi_pid=${pid:-NONE}"
+}
+
+assert_main_intact() {
+  local label="$1"
+  local cur
+  cur=$(main_snapshot)
+  if [ "$cur" = "$MAIN_BASE" ]; then
+    ok "主屏回归[$label]：$cur"
+  else
+    bad "主屏回归[$label] 发生变化！base=($MAIN_BASE) now=($cur)"
+  fi
+}
+
+cleanup_fakes() {
+  pct exec "$WL_CT" -- pkill -9 -x kx-fake-agent 2>/dev/null || true
+  sleep 0.5
+}
+
+start_fake() {
+  # 在 CT 212 后台启动 kx-fake-agent，输出写至 /tmp/fake-<name>.log
+  local name="$1"; shift
+  pct exec "$WL_CT" -- sh -c "nohup /usr/local/bin/kx-fake-agent --name '$name' $* > '/tmp/fake-${name}.log' 2>&1 </dev/null &"
+  for _ in $(seq 1 20); do
+    if status_raw | grep -qE "^  - ${name}( |$)"; then return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+
+wait_holder() {
+  local want="$1" max_s="${2:-10}"
+  local n=$((max_s * 5))
+  for _ in $(seq 1 "$n"); do
+    if [ "$(holder_of)" = "$want" ]; then return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+
+fd_count() {
+  pct exec "$1" -- sh -c "pid=\$(pgrep -x $2 | head -1); [ -n \"\$pid\" ] && ls /proc/\$pid/fd | wc -l || echo -1"
+}
+shm_count() {
+  pct exec "$1" -- sh -c "ipcs -m | awk 'NR>3 && NF>=6' | wc -l"
+}
+
+trap 'cleanup_fakes' EXIT
+
+command -v pct >/dev/null || { echo "必须在 PVE 宿主机运行" >&2; exit 2; }
+
+sec "Suite A: 基线与主屏/触摸快照"
+MAIN_BASE=$(main_snapshot)
+echo "主屏基线: $MAIN_BASE"
+case "$MAIN_BASE" in
+  status=connected\ enabled=enabled*kodi_pid=[0-9]*) ok "主屏初始在线且 Kodi 运行中" ;;
+  *) bad "主屏初始状态异常: $MAIN_BASE" ;;
+esac
+
+# 确认主屏连接器未出现在副屏代理列表
+if status_raw | grep -qi "$MAIN_CONN"; then
+  bad "主屏 $MAIN_CONN 不应出现在副屏状态中"
+else
+  ok "主屏 $MAIN_CONN 未出现在副屏代理列表"
+fi
+
+# 触摸基线
+TOUCH_PID_BEFORE=$(systemctl show -p MainPID --value panel-touch.service 2>/dev/null || echo 0)
+TOUCH_ACTIVE_BEFORE=$(systemctl is-active panel-touch.service 2>/dev/null || echo inactive)
+if [ "$TOUCH_ACTIVE_BEFORE" = "active" ] && [ "${TOUCH_PID_BEFORE:-0}" -gt 0 ]; then
+  ok "宿主 panel-touch.service 初始运行中 (pid=$TOUCH_PID_BEFORE)"
+else
+  bad "宿主 panel-touch.service 未运行 ($TOUCH_ACTIVE_BEFORE pid=$TOUCH_PID_BEFORE)"
+fi
+
+ORIG_HOLDER=$(holder_of)
+[ -n "$ORIG_HOLDER" ] && ok "初始持有者: $ORIG_HOLDER" || bad "当前无初始持有者"
+
+# 确保存在 wayland 与 xvfb-pipe 两个真实后端
+if status_raw | grep -qE "^  - wayland( |$)" && status_raw | grep -qE "^  - xvfb-pipe( |$)"; then
+  ok "真实双源 wayland + xvfb-pipe 均已注册"
+else
+  bad "缺少 wayland 或 xvfb-pipe 真实源（请先启动 211 pipe 与 212 wayland）"
+fi
+
+sec "Suite B: 协议健壮性（T2 竞争 / T4 非法目标 / T8 去重 / 双向热切换零泄漏）"
+cleanup_fakes
+
+# T2: 租约竞争，第二客户端申请被拒 BUSY，原 holder 不变
+before_h=$(holder_of)
+pct exec "$WL_CT" -- /usr/local/bin/kx-fake-agent --name fake-compete --request --seconds 2 > /tmp/kox-t2.log 2>&1 || true
+if grep -q "recv NACK" /tmp/kox-t2.log && [ "$(holder_of)" = "$before_h" ]; then
+  ok "T2 租约竞争：第二申请者收到 NACK，持有者不变 ($before_h)"
+else
+  bad "T2 租约竞争失败：holder=$(holder_of) log=$(tr '\n' ' ' < /tmp/kox-t2.log)"
+fi
+rm -f /tmp/kox-t2.log
+
+# T4: 切向不存在的目标应返回非零且 holder 不变
+before_h=$(holder_of)
+if ctl switch no-such-backend-39 >/dev/null 2>&1; then
+  bad "T4 不存在目标被错误接受"
+else
+  if [ "$(holder_of)" = "$before_h" ]; then
+    ok "T4 不存在目标被拒绝且持有者不变 ($before_h)"
+  else
+    bad "T4 拒绝后持有者改变: $before_h -> $(holder_of)"
+  fi
+fi
+
+# T8: 同名重复注册去重（非 holder 合并为 1 条，且同名重连不踢现 holder）
+start_fake fake-dup --seconds 15 || true
+start_fake fake-dup --seconds 15 || true
+sleep 0.5
+dup_cnt=$(status_raw | grep -cE "^  - fake-dup( |$)" || true)
+if [ "$dup_cnt" -eq 1 ]; then
+  ok "T8 同名非持有者去重：仅保留 1 条记录"
+else
+  bad "T8 同名去重失败：出现 $dup_cnt 条 fake-dup"
+fi
+cleanup_fakes
+
+# 3 轮双向热切换 + FD/SHM 泄漏与 0 PageFlip 错误校验
+kodi_fd0=$(fd_count "$KODI_CT" kodi.bin)
+xvfb_fd0=$(fd_count "$X_CT" kx-xvfb)
+xvfb_shm0=$(shm_count "$X_CT")
+wl_fd0=$(fd_count "$WL_CT" wl-present)
+ts_start=$(pct exec "$WL_CT" -- date "+%Y-%m-%d %H:%M:%S")
+sw_ok=1
+for r in 1 2 3; do
+  ctl switch wayland --wait 5 >/dev/null 2>&1 || sw_ok=0
+  ctl switch xvfb-pipe --wait 5 >/dev/null 2>&1 || sw_ok=0
+done
+ctl switch wayland --wait 5 >/dev/null 2>&1 || sw_ok=0
+kodi_fd1=$(fd_count "$KODI_CT" kodi.bin)
+xvfb_fd1=$(fd_count "$X_CT" kx-xvfb)
+xvfb_shm1=$(shm_count "$X_CT")
+wl_fd1=$(fd_count "$WL_CT" wl-present)
+pf_errs=$(pct exec "$WL_CT" -- journalctl -u panel-present --since "$ts_start" --no-pager 2>/dev/null | grep -c "PageFlip failed" || true)
+
+[ "$sw_ok" = "1" ] && ok "双向热切换 3 轮全部在 5s 内完成" || bad "双向热切换存在超时/失败"
+if [ "$kodi_fd1" -le "$kodi_fd0" ] && [ "$xvfb_fd1" -le "$xvfb_fd0" ] && [ "$xvfb_shm1" -le "$xvfb_shm0" ] && [ "$wl_fd1" -le "$wl_fd0" ]; then
+  ok "资源零泄漏：kodi_fd=${kodi_fd0}->${kodi_fd1} xvfb_fd=${xvfb_fd0}->${xvfb_fd1} xvfb_shm=${xvfb_shm0}->${xvfb_shm1} wl_fd=${wl_fd0}->${wl_fd1}"
+else
+  bad "资源疑似泄漏：before=($kodi_fd0,$xvfb_fd0,$xvfb_shm0,$wl_fd0) after=($kodi_fd1,$xvfb_fd1,$xvfb_shm1,$wl_fd1)"
+fi
+[ "$pf_errs" -eq 0 ] && ok "wl-present 切换期间 0 次 PageFlip failed" || bad "wl-present 切换期间出现 $pf_errs 次 PageFlip failed"
+assert_main_intact "SuiteB"
+
+sec "Suite C: 超时、串行化与失败回退（F8 / F1a / F1b / F4 / F7）"
+# 确保当前基线为 wayland
+ctl switch wayland --wait 5 >/dev/null 2>&1 || true
+
+# F1a + F8: 目标忽略 RESUME（静默卡死）-> 并发切源被拒 BUSY -> 超时标记 invalid -> 自动回退 wayland
+if start_fake fake-hang --ignore-resume --seconds 40; then
+  ok "F1a 假源 fake-hang 已注册"
+else
+  bad "F1a 假源 fake-hang 注册失败"
+fi
+if ctl switch fake-hang >/dev/null 2>&1; then
+  ok "F1a 发起切换 -> fake-hang"
+else
+  bad "F1a 发起切换失败"
+fi
+
+# F8: 切换进行中发起第二个并发切换，必须返回 BUSY（非零）
+if ctl switch xvfb-pipe >/dev/null 2>&1; then
+  bad "F8 并发切换未被串行化拒绝"
+else
+  ok "F8 切换进行中并发请求被正确拒绝 (BUSY)"
+fi
+
+echo "  等待 F1a 超时(10s) + no-signal(5s) + 回退..."
+if wait_holder wayland 20; then
+  if status_raw | grep -qE "^  - fake-hang .*\[invalid\]"; then
+    ok "F1a 目标无响应超时：fake-hang 已标记 [invalid] 并自动回退到 wayland"
+  else
+    bad "F1a 回退成功但 fake-hang 未标记 [invalid]：$(status_raw | grep fake-hang)"
+  fi
+else
+  bad "F1a 超时后未能自动回退到 wayland（当前 holder=$(holder_of)）"
+fi
+if pct exec "$KODI_CT" -- tail -30 /var/log/kodi-panel-shim.log | grep -q "switch timeout -> fake-hang (no signal)"; then
+  ok "F1a 垫片日志记录 no-signal 超时与回退"
+else
+  bad "F1a 垫片日志未见 switch timeout -> fake-hang (no signal)"
+fi
+cleanup_fakes
+assert_main_intact "F1a-F8"
+
+# F1b: 目标拿到 lease 但永远不发 FIRST_FRAME -> 首帧超时撤销租约 + invalid + 自动回退
+if start_fake fake-nofirst --request --ack-pause --seconds 60; then
+  ok "F1b 假源 fake-nofirst 已注册"
+else
+  bad "F1b 假源 fake-nofirst 注册失败"
+fi
+ctl switch fake-nofirst >/dev/null 2>&1 || true
+sleep 1
+if [ "$(holder_of)" = "fake-nofirst" ]; then
+  ok "F1b fake-nofirst 已领取租约（未上报 FIRST_FRAME）"
+else
+  bad "F1b fake-nofirst 未拿到租约（holder=$(holder_of)）"
+fi
+echo "  等待 F1b 首帧超时(10s) + no-signal(5s) + 回退..."
+if wait_holder wayland 20 && status_raw | grep -qE "^  - fake-nofirst .*\[invalid\]"; then
+  ok "F1b 首帧超时：已撤销租约、标记 [invalid] 并自动回退到 wayland"
+else
+  bad "F1b 首帧超时回退失败（holder=$(holder_of)）"
+fi
+assert_main_intact "F1b"
+
+# F4: 当前持有者拒绝应答 PAUSE_ACK（3s PAUSE 超时强制安全收回）
+if start_fake fake-nopause --request --first-frame --seconds 40; then
+  ok "F4 假源 fake-nopause 已注册"
+else
+  bad "F4 假源 fake-nopause 注册失败"
+fi
+if ctl switch fake-nopause --wait 5 >/dev/null 2>&1; then
+  ok "F4 fake-nopause 成功成为活跃持有者"
+else
+  bad "F4 fake-nopause 未能成为活跃持有者（holder=$(holder_of)）"
+fi
+t_p0=$(date +%s)
+ctl switch wayland --wait 8 >/dev/null 2>&1
+rc_f4=$?
+t_p1=$(date +%s)
+el_f4=$((t_p1 - t_p0))
+if [ "$rc_f4" -eq 0 ] && [ "$(holder_of)" = "wayland" ] && [ "$el_f4" -ge 2 ]; then
+  ok "F4 PAUSE 超时(${el_f4}s)：垫片强制撤销无应答持有者，wayland 顺利接管"
+else
+  bad "F4 PAUSE 超时恢复失败（rc=$rc_f4 elapsed=${el_f4}s holder=$(holder_of)）"
+fi
+assert_main_intact "F4"
+
+# F7: 当前持有者进程崩溃（kill -9），垫片立即收回并自动接管，且跳过已标记 [invalid] 的 fake-nofirst
+if ctl switch fake-nopause --wait 5 >/dev/null 2>&1; then
+  pct exec "$WL_CT" -- pkill -9 -f "kx-fake-agent --name fake-nopause" 2>/dev/null || true
+  sleep 2
+  h_after=$(holder_of)
+  if [ "$h_after" = "wayland" ] || [ "$h_after" = "xvfb-pipe" ]; then
+    ok "F7 持有者崩溃(SIGKILL)后自动由有效源接管 ($h_after)，且跳过 [invalid] 源"
+  else
+    bad "F7 持有者崩溃后未能自动恢复或误选了 invalid 源（holder=$h_after）"
+  fi
+else
+  bad "F7 切至 fake-nopause 前置失败"
+fi
+cleanup_fakes
+assert_main_intact "F7"
+
+sec "Suite D: 触摸连续性与白名单安全"
+TOUCH_PID_AFTER=$(systemctl show -p MainPID --value panel-touch.service 2>/dev/null || echo 0)
+TOUCH_ACTIVE_AFTER=$(systemctl is-active panel-touch.service 2>/dev/null || echo inactive)
+if [ "$TOUCH_ACTIVE_AFTER" = "active" ] && [ "$TOUCH_PID_AFTER" = "$TOUCH_PID_BEFORE" ]; then
+  ok "宿主 panel-touch.service 全程未中断 (pid=$TOUCH_PID_AFTER 未变)"
+else
+  bad "宿主 panel-touch.service 发生中断/重启：before=($TOUCH_ACTIVE_BEFORE,$TOUCH_PID_BEFORE) after=($TOUCH_ACTIVE_AFTER,$TOUCH_PID_AFTER)"
+fi
+
+if pct exec "$X_CT" -- sh -c 'ss -lnt | grep -q ":9500 " && pgrep -x kx-xinject >/dev/null'; then
+  ok "CT $X_CT 触摸注入器 kx-xinject 持续监听 :9500"
+else
+  bad "CT $X_CT kx-xinject 未监听 :9500"
+fi
+if pct exec "$WL_CT" -- sh -c 'ss -lnt | grep -q ":9500 " && pgrep -x wl-inject >/dev/null'; then
+  ok "CT $WL_CT 触摸注入器 wl-inject 持续监听 :9500"
+else
+  bad "CT $WL_CT wl-inject 未监听 :9500"
+fi
+
+# 越权来源拦截校验（211 -> 212:9500）
+before_rej=$(pct exec "$WL_CT" -- grep -c "rejected peer 192.168.2.211" /var/log/wl-inject.log 2>/dev/null || echo 0)
+pct exec "$X_CT" -- python3 -c "import socket; s=socket.create_connection(('192.168.2.212',9500),2); s.sendall(b'500 500 1\n'); s.close()" 2>/dev/null || true
+sleep 0.3
+after_rej=$(pct exec "$WL_CT" -- grep -c "rejected peer 192.168.2.211" /var/log/wl-inject.log 2>/dev/null || echo 0)
+if [ "$after_rej" -gt "$before_rej" ]; then
+  ok "wl-inject 实时拦截越权来源 192.168.2.211"
+else
+  bad "wl-inject 未拦截越权来源 192.168.2.211 ($before_rej -> $after_rej)"
+fi
+
+sec "Suite E: 恢复初始持有者与最终主屏回归"
+if [ -n "$ORIG_HOLDER" ]; then
+  if ctl switch "$ORIG_HOLDER" --wait 5 >/dev/null 2>&1; then
+    ok "已恢复初始持有者 ($ORIG_HOLDER)"
+  else
+    bad "恢复初始持有者 ($ORIG_HOLDER) 失败"
+  fi
+fi
+assert_main_intact "Final"
+
+echo
+echo "=========================================="
+echo "3.9 回归结果: PASS=$PASS FAIL=$FAIL"
+echo "=========================================="
+[ "$FAIL" -eq 0 ]
