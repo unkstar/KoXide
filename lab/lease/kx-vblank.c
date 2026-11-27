@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include <sys/ioctl.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 

@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
         if (n == 0) { printf("%s: disconnected\n", name); break; }
         printf("%s: recv %s fd=%d\n", name, tname(t), fd); fflush(stdout);
         if (t == KXP_PING) kxp_send(s, KXP_PONG, r, NULL, 0, -1);
-        if (t == KXP_PAUSE_REQ && ack) { struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = r; a.status = KXP_OK; kxp_send(s, KXP_PAUSE_ACK, r, &a, sizeof(a), -1); }
+        if (t == KXP_PAUSE_REQ && ack) { struct kxp_pause_ack a; memset(&a, 0, sizeof(a)); a.panel_id = 0; a.last_frame = 1; a.accepted = 1; kxp_send(s, KXP_PAUSE_ACK, r, &a, sizeof(a), -1); }
         if (t == KXP_RESUME && request) { struct kxp_lease_req rq; memset(&rq, 0, sizeof(rq)); kxp_send(s, KXP_LEASE_REQ, 2, &rq, sizeof(rq), -1); }
         if (fd >= 0) close(fd);
     }
