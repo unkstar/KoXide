@@ -63,6 +63,7 @@ static int g_lease_active = 0;
 static uint32_t g_lessee_id = 0;
 static uint32_t g_lease_seq = 1;
 static uint32_t g_client_frame = 0;
+static char g_standby_banner[64];
 
 static void setup_panel_locked(int fd);
 static void cleanup_panel_locked(void);
@@ -255,6 +256,22 @@ static void draw_standby_locked(void) {
         int tx = ox + dw / 2 - text_w / 2;
         int ty = oy + (int)(dh * 0.128) - (7 * scale) / 2;
         draw_text_buf(fb, g_w, g_h, g_pitch, tx, ty, scale, "STANDBY", 255, 255, 255);
+        if (g_standby_banner[0]) {
+            int bscale = 3;
+            int tw = kx_text_width(g_standby_banner, bscale), th = 7 * bscale, pad = bscale * 3;
+            int bw = tw + pad * 2, bh = th + pad * 2;
+            int bx0 = (int)g_w - bw - 32, by0 = 32;
+            for (int y = 0; y < bh; y++) {
+                int yy = by0 + y; if (yy < 0 || yy >= (int)g_h) continue;
+                unsigned char *row = fb + (size_t)yy * g_pitch;
+                for (int x = 0; x < bw; x++) {
+                    int xx = bx0 + x; if (xx < 0 || xx >= (int)g_w) continue;
+                    unsigned char *px = row + (size_t)xx * 4;
+                    px[0] = 20; px[1] = 20; px[2] = 20; px[3] = 255;
+                }
+            }
+            draw_text_buf(fb, g_w, g_h, g_pitch, bx0 + pad, by0 + pad, bscale, g_standby_banner, 255, 255, 255);
+        }
         if (drmModePageFlip(g_master_fd, g_crtc_id, g_fbids[back], 0, NULL) == 0) {
             g_front = back;
         } else if (drmModeSetCrtc(g_master_fd, g_crtc_id, g_fbids[back], 0, 0, &g_conn_id, 1, &g_mode) == 0) {
@@ -456,13 +473,15 @@ static void *render_thread(void *arg) {
     return NULL;
 }
 
-/* ---- DRM lease 服务：二进制协议 v1，多 agent 注册 + 纯 Pull 协商切换 ---- */
+/* ---- DRM lease 服务：二进制协议 v1，多 agent 注册 + 纯 Pull 协商切换 + 超时回退 ---- */
 #define MAX_AGENTS 8
 struct agent {
     int fd;
     char name[32];
     uint32_t caps;
     int used;
+    int invalid;
+    int first_frame_seen;
     int miss;
     unsigned long last_ok;
 };
@@ -470,6 +489,19 @@ static struct agent g_agents[MAX_AGENTS];
 static int g_holder = -1;
 static char g_preferred[32];
 static unsigned long g_pref_deadline = 0;
+static int g_sw_active = 0;
+static int g_sw_stage = 0; /* 1=等待目标租约与首帧，2=no-signal 停留后回退 */
+static char g_sw_target[32];
+static char g_sw_prev[32];
+static unsigned long g_sw_deadline = 0;
+
+static void draw_no_signal_banner(const char *target) {
+    pthread_mutex_lock(&g_drm_lock);
+    if (target && *target) snprintf(g_standby_banner, sizeof(g_standby_banner), "INPUT: %s - NO SIGNAL", target);
+    else g_standby_banner[0] = 0;
+    draw_standby_locked();
+    pthread_mutex_unlock(&g_drm_lock);
+}
 
 static void reclaim_crtc(void) {
     pthread_mutex_lock(&g_drm_lock);
@@ -573,10 +605,12 @@ static void force_revoke(const char *why) {
 
     int h = g_holder;
     if (h >= 0 && g_agents[h].used) {
+        unsigned long pto = g_conf.pause_timeout_ms >= 500 ? (unsigned long)g_conf.pause_timeout_ms : 3000UL;
         struct kxp_pause_req pr; memset(&pr, 0, sizeof(pr));
-        pr.panel_id = 0; pr.timeout_ms = 3000; pr.reason = KXP_PAUSE_SWITCH;
+        pr.panel_id = 0; pr.timeout_ms = (uint32_t)pto; pr.reason = KXP_PAUSE_SWITCH;
         (void)kxp_send(g_agents[h].fd, KXP_PAUSE_REQ, 0, &pr, sizeof(pr), -1);
-        unsigned long deadline = now_ms_mono() + 3000UL;
+        unsigned long deadline = now_ms_mono() + pto;
+        int got_ack = 0;
         for (;;) {
             unsigned long now = now_ms_mono();
             if (now >= deadline) break;
@@ -585,12 +619,13 @@ static void force_revoke(const char *why) {
             if (p <= 0) { if (p < 0 && errno == EINTR) continue; break; }
             uint8_t type = 0; uint32_t req = 0; uint8_t pl[256]; uint32_t len = sizeof(pl);
             int n = kxp_recv(g_agents[h].fd, &type, &req, pl, &len, NULL);
-            if (n == 0) break;
+            if (n == 0) { got_ack = 1; break; }
             if (n < 0) continue;
             g_agents[h].last_ok = now_ms_mono();
-            if (type == KXP_PAUSE_ACK) break;
+            if (type == KXP_PAUSE_ACK) { got_ack = 1; break; }
             if (type == KXP_PING) (void)kxp_send(g_agents[h].fd, KXP_PONG, req, NULL, 0, -1);
         }
+        if (!got_ack) shim_log("pause timeout (%lums) from %s, forcing revoke", pto, g_agents[h].name);
     }
 
     pthread_mutex_lock(&g_drm_lock);
@@ -612,9 +647,48 @@ static void force_revoke(const char *why) {
 
 static void broadcast_resume(void) {
     for (int k = 0; k < MAX_AGENTS; k++) {
-        if (!g_agents[k].used) continue;
+        if (!g_agents[k].used || g_agents[k].invalid) continue;
         (void)kxp_send(g_agents[k].fd, KXP_RESUME, 0, NULL, 0, -1);
         shim_log("broadcast RESUME to %s", g_agents[k].name);
+    }
+}
+
+static void switch_tick(void) {
+    if (!g_sw_active) return;
+    unsigned long now = now_ms_mono();
+    if (now < g_sw_deadline) return;
+
+    if (g_sw_stage == 1) {
+        int ti = agent_index(g_sw_target);
+        if (ti >= 0) {
+            g_agents[ti].invalid = 1;
+            if (g_holder == ti) force_revoke("first-frame-timeout");
+        }
+        shim_log("switch timeout -> %s (no signal), marking invalid, fallback -> %s",
+                 g_sw_target, g_sw_prev[0] ? g_sw_prev : "<auto>");
+        g_preferred[0] = 0;
+        draw_no_signal_banner(g_sw_target);
+        unsigned long hold = g_conf.no_signal_ms > 0 ? (unsigned long)g_conf.no_signal_ms : 5000UL;
+        g_sw_stage = 2;
+        g_sw_deadline = now + hold;
+    } else if (g_sw_stage == 2) {
+        g_sw_active = 0;
+        g_sw_stage = 0;
+        pthread_mutex_lock(&g_drm_lock);
+        g_standby_banner[0] = 0;
+        pthread_mutex_unlock(&g_drm_lock);
+        if (g_sw_prev[0]) {
+            int pi = agent_index(g_sw_prev);
+            if (pi >= 0 && !g_agents[pi].invalid) {
+                snprintf(g_preferred, sizeof(g_preferred), "%s", g_sw_prev);
+                unsigned long gto = g_conf.grant_timeout_ms >= 1000 ? (unsigned long)g_conf.grant_timeout_ms : 10000UL;
+                g_pref_deadline = now + gto;
+                (void)kxp_send(g_agents[pi].fd, KXP_RESUME, 0, NULL, 0, -1);
+                shim_log("switch fallback -> %s", g_sw_prev);
+                return;
+            }
+        }
+        broadcast_resume();
     }
 }
 
@@ -668,7 +742,11 @@ static int grant_to(int i, uint32_t req) {
     }
 
     g_holder = i;
+    g_agents[i].first_frame_seen = 0;
     g_preferred[0] = 0;
+    pthread_mutex_lock(&g_drm_lock);
+    g_standby_banner[0] = 0;
+    pthread_mutex_unlock(&g_drm_lock);
     shim_log("lease granted seq=%u to %s", g.lease_seq, g_agents[i].name);
 
     /* 广播后台信号：让其他源保持待命，等待 RESUME 再申请 */
@@ -713,7 +791,7 @@ static void send_status(int c, uint32_t req) {
         if (al > sizeof(st.agents[n])) al = sizeof(st.agents[n]);
         st.agent_len[n] = (uint8_t)al;
         memcpy(st.agents[n], g_agents[i].name, al);
-        st.agent_caps[n] = g_agents[i].caps;
+        st.agent_caps[n] = g_agents[i].caps | (g_agents[i].invalid ? KXP_CAP_INVALID : 0u);
         n++;
     }
     st.agent_count = n;
@@ -752,6 +830,11 @@ static void handle_msg(int i, uint8_t type, uint32_t req, uint8_t *pl, uint32_t 
             (void)kxp_send(fd, KXP_NACK, req, &n, sizeof(n), -1);
             break;
         }
+        if (g_sw_active && g_sw_stage == 2) {
+            struct kxp_nack n; memset(&n, 0, sizeof(n)); n.req_id = req; n.error = KXP_BUSY;
+            (void)kxp_send(fd, KXP_NACK, req, &n, sizeof(n), -1);
+            break;
+        }
         if (active) {
             if (g_preferred[0] && strcmp(g_preferred, g_agents[i].name) == 0 && g_holder != i) {
                 shim_log("switch: revoking holder for %s", g_agents[i].name);
@@ -775,10 +858,20 @@ static void handle_msg(int i, uint8_t type, uint32_t req, uint8_t *pl, uint32_t 
             memcpy(&f, pl, sizeof(f));
             g_client_frame = f.frame_seq;
             shim_log("first frame seq=%u from %s", f.frame_seq, fd >= 0 ? g_agents[i].name : "?");
-            if (fd >= 0 && g_holder == i && g_conf.osd_ms > 0) {
-                char osd[64];
-                snprintf(osd, sizeof(osd), "INPUT: %s", g_agents[i].name);
-                send_osd(fd, osd, (uint32_t)g_conf.osd_ms);
+            if (fd >= 0 && g_holder == i) {
+                g_agents[i].first_frame_seen = 1;
+                g_agents[i].invalid = 0;
+                if (g_sw_active && g_sw_stage == 1 && strcmp(g_agents[i].name, g_sw_target) == 0) {
+                    g_sw_active = 0;
+                    g_sw_stage = 0;
+                    g_preferred[0] = 0;
+                    shim_log("switch complete -> %s", g_agents[i].name);
+                }
+                if (g_conf.osd_ms > 0) {
+                    char osd[64];
+                    snprintf(osd, sizeof(osd), "INPUT: %s", g_agents[i].name);
+                    send_osd(fd, osd, (uint32_t)g_conf.osd_ms);
+                }
             }
         }
         break;
@@ -864,6 +957,7 @@ static void *lease_server(void *arg) {
         }
 
         agent_reap();
+        switch_tick();
         int pr = poll(pf, (nfds_t)np, 200);
         if (pr < 0) { if (errno == EINTR) continue; usleep(100000); continue; }
 
@@ -934,6 +1028,8 @@ static void *lease_server(void *arg) {
                 }
             } else if (type == KXP_CTL_REVOKE) {
                 g_preferred[0] = 0;
+                g_sw_active = 0;
+                g_sw_stage = 0;
                 force_revoke("ctl");
                 struct kxp_ack a; memset(&a, 0, sizeof(a)); a.req_id = req; a.status = KXP_OK;
                 (void)kxp_send(c, KXP_ACK, req, &a, sizeof(a), -1);
@@ -946,6 +1042,15 @@ static void *lease_server(void *arg) {
                 if (l > sizeof(sw.name)) l = sizeof(sw.name);
                 memcpy(want, sw.name, l); want[l] = 0;
 
+                if (g_sw_active) {
+                    shim_log("ctl switch rejected (switch in progress -> %s): %s", g_sw_target, want);
+                    struct kxp_nack nk; memset(&nk, 0, sizeof(nk));
+                    nk.req_id = req; nk.error = KXP_BUSY;
+                    kxp_setstr(&nk.msg_len, nk.msg, "switch already in progress", sizeof(nk.msg));
+                    (void)kxp_send(c, KXP_NACK, req, &nk, sizeof(nk), -1);
+                    close(c);
+                    continue;
+                }
                 int ti = agent_index(want);
                 if (ti < 0) {
                     shim_log("ctl switch rejected (not registered): %s", want);
@@ -962,9 +1067,19 @@ static void *lease_server(void *arg) {
                     close(c);
                     continue;
                 }
-                memcpy(g_preferred, want, l); g_preferred[l] = 0;
-                g_pref_deadline = now_ms_mono() + 15000UL;
-                shim_log("ctl switch -> %s", g_preferred);
+                g_agents[ti].invalid = 0; /* 手动选择清除 invalid 标记 */
+                if (g_holder >= 0 && g_agents[g_holder].used)
+                    snprintf(g_sw_prev, sizeof(g_sw_prev), "%s", g_agents[g_holder].name);
+                else
+                    g_sw_prev[0] = 0;
+                snprintf(g_sw_target, sizeof(g_sw_target), "%s", want);
+                snprintf(g_preferred, sizeof(g_preferred), "%s", want);
+                unsigned long gto = g_conf.grant_timeout_ms >= 1000 ? (unsigned long)g_conf.grant_timeout_ms : 10000UL;
+                g_pref_deadline = now_ms_mono() + gto;
+                g_sw_active = 1;
+                g_sw_stage = 1;
+                g_sw_deadline = now_ms_mono() + gto;
+                shim_log("ctl switch -> %s (prev=%s timeout=%lums)", g_preferred, g_sw_prev[0] ? g_sw_prev : "<none>", gto);
 
                 if (g_holder >= 0 && g_holder != ti) force_revoke("switch");
 
@@ -973,6 +1088,8 @@ static void *lease_server(void *arg) {
                 if (rrc != 0) {
                     shim_log("ctl switch -> %s: send RESUME failed", want);
                     g_preferred[0] = 0;
+                    g_sw_active = 0;
+                    g_sw_stage = 0;
                     struct kxp_nack nk; memset(&nk, 0, sizeof(nk));
                     nk.req_id = req; nk.error = KXP_INTERNAL;
                     kxp_setstr(&nk.msg_len, nk.msg, "failed to wake target agent", sizeof(nk.msg));

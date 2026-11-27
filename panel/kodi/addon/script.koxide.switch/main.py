@@ -73,7 +73,7 @@ def sync_keymap():
 
 def parse_agent_token(raw):
     non_pres = "[non-preserving]" in raw
-    name = raw.replace("[non-preserving]", "").strip()
+    name = raw.replace("[non-preserving]", "").replace("[invalid]", "").strip()
     return name, non_pres
 
 

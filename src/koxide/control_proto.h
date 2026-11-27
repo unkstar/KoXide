@@ -54,6 +54,7 @@ enum kxp_pause_reason {
 #define KXP_CAP_TOUCH              0x2u
 #define KXP_CAP_HOT_SWITCH         0x4u
 #define KXP_CAP_DIRECT_DRM         0x8u
+#define KXP_CAP_INVALID            0x80000000u
 
 struct kxp_hdr {
     uint32_t magic;

@@ -16,6 +16,9 @@ struct koxide_conf {
     int  osd_ms;
     int  capture_fps;
     int  hotplug_poll_ms;
+    int  pause_timeout_ms;
+    int  grant_timeout_ms;
+    int  no_signal_ms;
     int  loaded;
 };
 
@@ -32,6 +35,9 @@ static inline void kx_conf_load(struct koxide_conf *c, const char *path) {
     c->osd_ms = 3000;
     c->capture_fps = 30;
     c->hotplug_poll_ms = 2000;
+    c->pause_timeout_ms = 3000;
+    c->grant_timeout_ms = 10000;
+    c->no_signal_ms = 5000;
     strcpy(c->panel_mode, "auto");
     FILE *f = fopen(path ? path : KX_CONF_PATH, "r");
     if (!f) return;
@@ -50,6 +56,9 @@ static inline void kx_conf_load(struct koxide_conf *c, const char *path) {
         else if (!strcmp(k, "osd_ms")) { int val = atoi(v); if (val >= 0) c->osd_ms = val; }
         else if (!strcmp(k, "capture_fps")) { int val = atoi(v); if (val >= 1 && val <= 240) c->capture_fps = val; }
         else if (!strcmp(k, "hotplug_poll_ms")) { int val = atoi(v); if (val >= 500) c->hotplug_poll_ms = val; }
+        else if (!strcmp(k, "pause_timeout_ms")) { int val = atoi(v); if (val >= 500 && val <= 30000) c->pause_timeout_ms = val; }
+        else if (!strcmp(k, "grant_timeout_ms")) { int val = atoi(v); if (val >= 1000 && val <= 30000) c->grant_timeout_ms = val; }
+        else if (!strcmp(k, "no_signal_ms")) { int val = atoi(v); if (val >= 0 && val <= 30000) c->no_signal_ms = val; }
     }
     fclose(f);
     c->loaded = 1;
