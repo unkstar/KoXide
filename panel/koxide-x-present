@@ -1,0 +1,34 @@
+#!/bin/bash
+# koxide-x-present — X 后端统一呈现启动包装（读取 display.conf 的帧率与自定义源名）
+set -u
+MODE=${1:-pipe}
+[ -r /usr/local/lib/koxide-common.sh ] && . /usr/local/lib/koxide-common.sh && koxide_load_display_env
+FPS=${CAPTURE_FPS:-60}
+
+pick_name() {
+    local def="$1"
+    local cur="${SOURCE_NAME:-}"
+    case "$cur" in
+        ""|wayland|xvfb-pipe|xvfb-dma|xorg-lease|xvfb+pipe|xvfb+dma|xorg+lease) echo "$def" ;;
+        *) echo "$cur" ;;
+    esac
+}
+
+case "$MODE" in
+  pipe)
+    NAME=$(pick_name xvfb-pipe)
+    exec /usr/local/bin/kx-xvfb --name "$NAME" --display :99 --fps "$FPS" --fbdir /tmp/xvfbdir
+    ;;
+  dma)
+    NAME=$(pick_name xvfb-dma)
+    exec /usr/local/bin/kx-xvfb --name "$NAME" --display :99 --fps "$FPS" --dma --fbdir /tmp/xvfbdir
+    ;;
+  xorg)
+    NAME=$(pick_name xorg-lease)
+    exec /usr/local/bin/kx-xorg --name "$NAME" --display :1
+    ;;
+  *)
+    echo "usage: koxide-x-present pipe|dma|xorg" >&2
+    exit 2
+    ;;
+esac

@@ -1,11 +1,11 @@
 [Unit]
-Description=Panel X backend: xvfb+dma (agent xvfb-dma)
+Description=Panel X backend: xvfb+dma
 After=panel-xvfb.service
 Requires=panel-xvfb.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/kx-xvfb --name xvfb-dma --display :99 --fps 60 --dma --fbdir /tmp/xvfbdir
+ExecStart=/usr/local/bin/koxide-x-present dma
 Restart=always
 RestartSec=2
 TimeoutStopSec=5

@@ -1,16 +1,33 @@
 #!/bin/bash
-# koxide-bench — 从日志抽取各后端的帧率统计，形成性能基线
+# koxide-bench — 从 journald / 日志抽取各后端的帧率统计，形成性能基线
 set -u
-echo "== wayland（panel-present 日志）"
-grep -hE "stats flips=" /var/log/panel-present.log 2>/dev/null | tail -3 || echo "  无数据"
+collect_stats() {
+    local unit="$1" legacy="$2" out=""
+    if command -v journalctl >/dev/null 2>&1; then
+        out=$(journalctl -u "$unit" -n 200 --no-pager 2>/dev/null | grep -E "stats flips=" | tail -3 || true)
+    fi
+    if [ -z "$out" ] && [ -r "$legacy" ]; then
+        out=$(grep -hE "stats flips=" "$legacy" 2>/dev/null | tail -3 || true)
+    fi
+    [ -n "$out" ] && echo "$out" || echo "  无数据"
+}
+
+echo "== wayland (panel-present)"
+WL_OUT=$(collect_stats panel-present /var/log/panel-present.log)
+echo "$WL_OUT"
 echo
-echo "== xvfb / dma（kx-xvfb 日志）"
-grep -hE "stats flips=" /var/log/kx-xvfb.log 2>/dev/null | tail -3 || echo "  无数据"
+echo "== xvfb-pipe (panel-x-pipe)"
+XP_OUT=$(collect_stats panel-x-pipe /var/log/kx-xvfb.log)
+echo "$XP_OUT"
+echo
+echo "== xvfb-dma (panel-x-dma)"
+XD_OUT=$(collect_stats panel-x-dma /var/log/kx-xvfb.log)
+echo "$XD_OUT"
 echo
 echo "== 帧时间（1/fps，仅反映呈现节拍，不含触摸→合成延迟）"
 /usr/local/bin/koxide-ctl status 2>/dev/null | sed -n "s/^lease *: */lease: /p;s/^holder *: */holder: /p;s/^frames *: */frames: /p"
-awk '
+printf "%s\n%s\n%s\n" "$WL_OUT" "$XP_OUT" "$XD_OUT" | awk '
 /stats flips=/ {
   for (i = 1; i <= NF; i++) if ($i ~ /\(.*fps\)/) { gsub(/[()]/,"",$i); fps=$i }
-  if (fps > 0) printf "  最近一档: %.1f fps, 帧时间 %.1f ms\n", fps, 1000.0/fps
-}' /var/log/panel-present.log /var/log/kx-xvfb.log 2>/dev/null | tail -2
+  if (fps+0 > 0) printf "  最近一档: %.1f fps, 帧时间 %.1f ms\n", fps+0, 1000.0/(fps+0)
+}' | tail -3

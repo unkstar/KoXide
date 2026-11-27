@@ -1,10 +1,10 @@
 [Unit]
-Description=Panel X backend: xorg+lease (agent xorg-lease)
+Description=Panel X backend: xorg+lease
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/kx-xorg --name xorg-lease --display :1
+ExecStart=/usr/local/bin/koxide-x-present xorg
 Restart=always
 RestartSec=2
 TimeoutStopSec=5
