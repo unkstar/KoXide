@@ -5,7 +5,7 @@
 #   2) 协议状态机与健壮性（T2 租约竞争、T4 非法目标拒绝、T8 同名去重不踢 holder、双向热切换零泄漏）
 #   3) 超时与失败回退（F8 并发切换串行化、F1a 目标不响应 RESUME 超时+invalid+自动回退、
 #      F1b 目标拿到租约不出首帧超时+撤销+invalid+自动回退、F4 PAUSE 超时强制收回、F7 holder 崩溃自动接管跳过 invalid）
-#   4) 触摸连续性与安全白名单校验（宿主 panel-touch PID 不断、容器 9500 监听存活、白名单防子串绕过）
+#   4) 触摸连续性与自动随源路由（宿主 panel-touch PID 不断、0660 共享 Unix 套接字、wayland↔xvfb-pipe 自动切换路由）
 set -u
 
 KODI_CT=${KOXIDE_KODI:-200}
@@ -224,7 +224,7 @@ if wait_holder wayland 20; then
 else
   bad "F1a 超时后未能自动回退到 wayland（当前 holder=$(holder_of)）"
 fi
-if pct exec "$KODI_CT" -- tail -30 /var/log/kodi-panel-shim.log | grep -q "switch timeout -> fake-hang (no signal)"; then
+if pct exec "$KODI_CT" -- tail -30 /var/log/koxide/panel.log 2>/dev/null | grep -q "switch timeout -> fake-hang (no signal)"; then
   ok "F1a 垫片日志记录 no-signal 超时与回退"
 else
   bad "F1a 垫片日志未见 switch timeout -> fake-hang (no signal)"
@@ -292,7 +292,7 @@ fi
 cleanup_fakes
 assert_main_intact "F7"
 
-sec "Suite D: 触摸连续性与白名单安全"
+sec "Suite D: 触摸连续性、自动随源路由与套接字权限"
 TOUCH_PID_AFTER=$(systemctl show -p MainPID --value panel-touch.service 2>/dev/null || echo 0)
 TOUCH_ACTIVE_AFTER=$(systemctl is-active panel-touch.service 2>/dev/null || echo inactive)
 if [ "$TOUCH_ACTIVE_AFTER" = "active" ] && [ "$TOUCH_PID_AFTER" = "$TOUCH_PID_BEFORE" ]; then
@@ -301,26 +301,31 @@ else
   bad "宿主 panel-touch.service 发生中断/重启：before=($TOUCH_ACTIVE_BEFORE,$TOUCH_PID_BEFORE) after=($TOUCH_ACTIVE_AFTER,$TOUCH_PID_AFTER)"
 fi
 
-if pct exec "$X_CT" -- sh -c 'ss -lnt | grep -q ":9500 " && pgrep -x kx-xinject >/dev/null'; then
-  ok "CT $X_CT 触摸注入器 kx-xinject 持续监听 :9500"
+if pct exec "$WL_CT" -- sh -c 'test -S /opt/panel/touch-wayland.sock && [ "$(stat -c %a /opt/panel/touch-wayland.sock)" = "660" ]'; then
+  ok "CT $WL_CT 触摸 Unix socket /opt/panel/touch-wayland.sock 就绪 (0660)"
 else
-  bad "CT $X_CT kx-xinject 未监听 :9500"
+  bad "CT $WL_CT 缺少 0660 /opt/panel/touch-wayland.sock"
 fi
-if pct exec "$WL_CT" -- sh -c 'ss -lnt | grep -q ":9500 " && pgrep -x wl-inject >/dev/null'; then
-  ok "CT $WL_CT 触摸注入器 wl-inject 持续监听 :9500"
+if pct exec "$X_CT" -- sh -c 'test -S /opt/panel/touch-x.sock && [ "$(stat -c %a /opt/panel/touch-x.sock)" = "660" ]'; then
+  ok "CT $X_CT 触摸 Unix socket /opt/panel/touch-x.sock 就绪 (0660)"
 else
-  bad "CT $WL_CT wl-inject 未监听 :9500"
+  bad "CT $X_CT 缺少 0660 /opt/panel/touch-x.sock"
 fi
 
-# 越权来源拦截校验（211 -> 212:9500）
-before_rej=$(pct exec "$WL_CT" -- grep -c "rejected peer 192.168.2.211" /var/log/wl-inject.log 2>/dev/null || echo 0)
-pct exec "$X_CT" -- python3 -c "import socket; s=socket.create_connection(('192.168.2.212',9500),2); s.sendall(b'500 500 1\n'); s.close()" 2>/dev/null || true
-sleep 0.3
-after_rej=$(pct exec "$WL_CT" -- grep -c "rejected peer 192.168.2.211" /var/log/wl-inject.log 2>/dev/null || echo 0)
-if [ "$after_rej" -gt "$before_rej" ]; then
-  ok "wl-inject 实时拦截越权来源 192.168.2.211"
+# 自动随源路由验证：wayland -> touch-wayland.sock，xvfb-pipe -> touch-x.sock
+ctl switch wayland --wait 5 >/dev/null 2>&1 || true
+sleep 1.2
+if grep -q "holder=wayland" /run/koxide-touch-route 2>/dev/null && grep -q "touch-wayland.sock" /run/koxide-touch-route 2>/dev/null; then
+  ok "触摸自动路由 -> wayland (touch-wayland.sock)"
 else
-  bad "wl-inject 未拦截越权来源 192.168.2.211 ($before_rej -> $after_rej)"
+  bad "触摸未路由至 wayland：$(tr '\n' ' ' < /run/koxide-touch-route 2>/dev/null)"
+fi
+ctl switch xvfb-pipe --wait 5 >/dev/null 2>&1 || true
+sleep 1.2
+if grep -q "holder=xvfb-pipe" /run/koxide-touch-route 2>/dev/null && grep -q "touch-x.sock" /run/koxide-touch-route 2>/dev/null; then
+  ok "触摸自动路由 -> xvfb-pipe (touch-x.sock)"
+else
+  bad "触摸未路由至 xvfb-pipe：$(tr '\n' ' ' < /run/koxide-touch-route 2>/dev/null)"
 fi
 
 sec "Suite E: 恢复初始持有者与最终主屏回归"

@@ -1,11 +1,11 @@
 [Unit]
-Description=Panel touch injector (evdev bridge -> XTest on :99)
+Description=Panel touch injector (shared Unix socket -> XTest on :99)
 After=panel-xvfb.service
 
 [Service]
 Type=simple
 PrivateTmp=no
-ExecStart=/usr/local/bin/kx-xinject :99 9500
+ExecStart=/usr/local/bin/kx-xinject :99 --unix /opt/panel/touch-x.sock
 Restart=on-failure
 RestartSec=2
 
