@@ -1,0 +1,51 @@
+# KoXide Home Assistant 接入片段（放进 configuration.yaml）
+# 前置：
+#   1. 在 PVE 宿主机启用 HTTP 控制接口：koxide deploy api --allow 192.168.2.0/24
+#   2. 将 koxide-switcher.js 复制到 /config/www/koxide-switcher.js
+#   3. 将下方片段合并进 /config/configuration.yaml（按需替换 192.168.2.10 为你的 PVE IP）
+
+frontend:
+  extra_module_url:
+    - /local/koxide-switcher.js?v=1
+
+rest:
+  - resource: http://192.168.2.10:8790/api/v1/status
+    scan_interval: 5
+    timeout: 3
+    sensor:
+      - name: "KoXide Panel Source"
+        unique_id: koxide_panel_source
+        value_template: "{{ value_json.holder if value_json.holder else 'standby' }}"
+        json_attributes:
+          - panel_id
+          - connected
+          - mode
+          - lease_active
+          - holder
+          - holder_session_preserving
+          - agents
+          - touch_route
+
+rest_command:
+  koxide_switch:
+    url: http://192.168.2.10:8790/api/v1/switch
+    method: POST
+    content_type: "application/json"
+    payload: '{"target": "{{ target }}", "wait": {{ wait | default(6) }}}'
+    timeout: 10
+  koxide_cycle:
+    url: http://192.168.2.10:8790/api/v1/cycle
+    method: POST
+    content_type: "application/json"
+    payload: '{"wait": {{ wait | default(6) }}}'
+    timeout: 10
+  koxide_revoke:
+    url: http://192.168.2.10:8790/api/v1/revoke
+    method: POST
+    content_type: "application/json"
+    payload: '{}'
+    timeout: 8
+
+# Lovelace 仪表盘卡片用法（若视图为 type: panel，建议用 vertical-stack 包裹主网格与本卡片，本卡片固定悬浮右上角不占高度）：
+#   - type: custom:koxide-switcher-card
+#     entity: sensor.koxide_panel_source

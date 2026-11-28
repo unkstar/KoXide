@@ -159,6 +159,8 @@ koxide test                                 # 运行全链路自动化回归测�
 | `POST /api/v1/cycle` | 一键轮转到下一个有效源（自动跳过 `invalid`）：`{"wait": 5}` |
 | `POST /api/v1/revoke` | 归还租约，副屏切至 PM5544 待机图 |
 
+> **Home Assistant 集成**：仓库提供零 HACS 依赖的悬浮切源微件 [koxide-switcher.js](../panel/homeassistant/koxide-switcher.js) 与 `configuration.yaml` 示例片段 [configuration-snippet.yaml](../panel/homeassistant/configuration-snippet.yaml)，全部控制经 HA 后端 `rest` + `rest_command` 完成，支持右上角悬浮下拉切源且不占网格。
+
 ---
 
 ## 7. 日志与排障
