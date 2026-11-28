@@ -239,7 +239,7 @@ EOF
 
 deploy_display() {
     require_pve
-    local ct="" backend="wayland" name="" url="" scale="" fps="" mode=""
+    local ct="" backend="wayland" name="" url="" scale="" fps="" mode="" chrome_args="" chrome_profile=""
     local share_dir="$DEFAULT_SHARE" card="auto" dry=0 revert=0 kodi_ct="$DEFAULT_KODI"
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -250,6 +250,8 @@ deploy_display() {
             --scale) scale=$2; shift 2;;
             --fps) fps=$2; shift 2;;
             --mode) mode=$2; shift 2;;
+            --chrome-args) chrome_args=$2; shift 2;;
+            --chrome-profile) chrome_profile=$2; shift 2;;
             --dir) share_dir=$2; shift 2;;
             --card) card=$2; shift 2;;
             --kodi) kodi_ct=$2; shift 2;;
@@ -301,6 +303,8 @@ deploy_display() {
     [ -n "$fps" ]   || fps="auto"
     [ -n "$mode" ]  || mode=$(read_ct_dconf PANEL_MODE)
     [ -n "$mode" ]  || mode="auto"
+    [ -n "$chrome_args" ] || chrome_args=$(read_ct_dconf CHROME_EXTRA_ARGS)
+    [ -n "$chrome_profile" ] || chrome_profile=$(read_ct_dconf CHROME_PROFILE)
 
     log "部署显示源 -> LXC $ct (backend=$backend name=$name)"
     ensure_ct_mounts "$ct" "$share_dir" "$card" 1 "$dry"
@@ -324,6 +328,8 @@ PANEL_URL=${url}
 UI_SCALE=${scale}
 CAPTURE_FPS=${fps}
 PANEL_MODE=${mode}
+CHROME_EXTRA_ARGS=${chrome_args}
+CHROME_PROFILE=${chrome_profile}
 EOF"
 
     if [ "$backend" = "wayland" ]; then

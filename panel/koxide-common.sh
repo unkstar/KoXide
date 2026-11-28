@@ -30,6 +30,12 @@ koxide_load_display_env() {
         v=$(koxide_conf_get "$KOXIDE_DISPLAY_CONF" UI_SCALE || true)
         UI_SCALE=${v:-2}
     fi
+    if [ -z "${CHROME_EXTRA_ARGS:-}" ]; then
+        CHROME_EXTRA_ARGS=$(koxide_conf_get "$KOXIDE_DISPLAY_CONF" CHROME_EXTRA_ARGS || true)
+    fi
+    if [ -z "${CHROME_PROFILE:-}" ]; then
+        CHROME_PROFILE=$(koxide_conf_get "$KOXIDE_DISPLAY_CONF" CHROME_PROFILE || true)
+    fi
     if [ -z "${CAPTURE_FPS:-}" ]; then
         v=$(koxide_conf_get "$KOXIDE_DISPLAY_CONF" CAPTURE_FPS || true)
         if [ -z "$v" ] || [ "$v" = "auto" ]; then
@@ -72,5 +78,5 @@ koxide_load_display_env() {
     esac
     [ "${PANEL_W:-0}" -gt 0 ] 2>/dev/null || PANEL_W=2048
     [ "${PANEL_H:-0}" -gt 0 ] 2>/dev/null || PANEL_H=1536
-    export BACKEND SOURCE_NAME PANEL_URL UI_SCALE CAPTURE_FPS PANEL_W PANEL_H
+    export BACKEND SOURCE_NAME PANEL_URL UI_SCALE CHROME_EXTRA_ARGS CHROME_PROFILE CAPTURE_FPS PANEL_W PANEL_H
 }

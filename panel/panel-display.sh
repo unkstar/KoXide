@@ -14,15 +14,16 @@ export TZ=${TZ:-Asia/Shanghai}
 W=${PANEL_W:-2048}
 H=${PANEL_H:-1536}
 SCALE=${UI_SCALE:-2}
-[ "$SCALE" -lt 1 ] 2>/dev/null && SCALE=1
-DW=$((W / SCALE))
-DH=$((H / SCALE))
+case "$SCALE" in ""|*[!0-9.]*) SCALE=2 ;; esac
+DW=$(awk -v w="$W" -v s="$SCALE" 'BEGIN{if(s<=0)s=1; printf "%d", w/s}')
+DH=$(awk -v h="$H" -v s="$SCALE" 'BEGIN{if(s<=0)s=1; printf "%d", h/s}')
 URL=${PANEL_URL:-http://127.0.0.1/panel/index.html}
 SRC=${SOURCE_NAME:-wayland}
 TOUCH_SOCK="/opt/panel/touch-${SRC}.sock"
-PROFILE=/root/.chromium-wl
+PROFILE=${CHROME_PROFILE:-/root/.chromium-wl}
 LOGDIR=/var/log/koxide
-mkdir -p "$LOGDIR"
+mkdir -p "$LOGDIR" "$PROFILE"
+rm -f "$PROFILE/SingletonLock" "$PROFILE/SingletonSocket" "$PROFILE/SingletonCookie" 2>/dev/null || true
 
 pkill -TERM -f chromium 2>/dev/null || true
 pkill -TERM -f wl-inject 2>/dev/null || true
@@ -44,12 +45,18 @@ swaymsg output HEADLESS-1 mode "${W}x${H}" >/dev/null 2>&1 || true
 
 setsid /usr/local/bin/wl-inject --unix "$TOUCH_SOCK" > "$LOGDIR/wl-inject.log" 2>&1 &
 sleep 0.5
+EXTRA_ARGS=()
+if [ -n "${CHROME_EXTRA_ARGS:-}" ]; then
+    # shellcheck disable=SC2206
+    EXTRA_ARGS=(${CHROME_EXTRA_ARGS})
+fi
 setsid chromium --ozone-platform=wayland --enable-features=UseOzonePlatform --kiosk --no-sandbox \
   --disable-dev-shm-usage --num-raster-threads=4 \
-  --no-first-run --no-default-browser-check --disable-infobars \
+  --no-first-run --no-default-browser-check --disable-infobars --hide-scrollbars \
   --window-size="$DW,$DH" --force-device-scale-factor="$SCALE" \
   --user-data-dir="$PROFILE" --ignore-certificate-errors \
   --remote-debugging-port=9222 --lang=zh-CN --disable-features=TranslateUI,Translate \
+  "${EXTRA_ARGS[@]}" \
   "$URL" > "$LOGDIR/chromium.log" 2>&1 &
 
 echo "display up: ${W}x${H} (scale=$SCALE, source=$SRC, touch=$TOUCH_SOCK), url=$URL"
