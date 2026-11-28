@@ -1,0 +1,14 @@
+[Unit]
+Description=KoXide HTTP control API (direct lease.sock bridge, CIDR-restricted)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/koxide-api
+ExecStart=/usr/bin/python3 /usr/local/sbin/koxide-api.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -86,6 +86,7 @@ koxide doctor [--kodi 200] [--display 211,212] # 全链路健康体检
 koxide switch <name> [--wait 5] [--kodi 200]   # 切换副屏源并等待确认上屏
 koxide revoke [--kodi 200]                  # 归还租约，副屏切至 PM5544 待机画面
 koxide setup [--kodi 200]                   # 交互式同时点亮全部屏幕编号配置 panel.conf
+koxide deploy api [--port 8790] [--allow CIDR] # 部署跨容器 HTTP 控制 API（默认仅 localhost）
 koxide upgrade [--kodi 200] [--display 211,212] [--graceful]  # 一键升级全集群
 koxide test                                 # 运行全链路自动化回归测试
 ```
@@ -142,7 +143,25 @@ koxide test                                 # 运行全链路自动化回归测�
 
 ---
 
-## 6. 日志与排障
+## 6. 跨容器 HTTP 控制接口（`koxide-api`）
+
+通过 `koxide deploy api --allow <CIDR>` 在宿主机部署（默认端口 `8790`，配置文件 `/etc/default/koxide-api`）：
+
+- **安全边界（Fail-Closed）**：内网免鉴权，但**必须显式配置 `KOXIDE_API_ALLOW_CIDR`**（例如 `192.168.2.0/24`）；未配置时默认仅监听 `127.0.0.1` 且仅放行回环地址，越权 IP 返回 `403 Forbidden`。
+- **CORS 与 Chromium 私有网络支持**：自动响应 `OPTIONS` 预检并附带 `Access-Control-Allow-Private-Network: true`，容器内 `127.0.0.1` 网页可直接 `fetch` 宿主机 API。
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /` | 内置 Web 调试与切换控制台（`KOXIDE_API_DEBUG_UI=0` 可关闭） |
+| `GET /api/v1/health` | 健康检查（含 `shim_ready` 与生效的 `allow_cidrs`） |
+| `GET /api/v1/status` | 查询副屏分辨率、租约、当前 `holder`、`agents[]`（含 `session_preserving`/`invalid`）与 `touch_route` |
+| `POST /api/v1/switch` | 切源：`{"target": "xvfb-pipe", "wait": 5}`（`wait` 可选，同步等待上屏确认；并发冲突返回 `409`） |
+| `POST /api/v1/cycle` | 一键轮转到下一个有效源（自动跳过 `invalid`）：`{"wait": 5}` |
+| `POST /api/v1/revoke` | 归还租约，副屏切至 PM5544 待机图 |
+
+---
+
+## 7. 日志与排障
 
 ### 日志位置
 
@@ -168,7 +187,7 @@ koxide test                                 # 运行全链路自动化回归测�
 
 ---
 
-## 7. 协议概览与已知限制
+## 8. 协议概览与已知限制
 
 控制协议定义在 [control_proto.h](../src/koxide/control_proto.h)（`AF_UNIX` + `SOCK_SEQPACKET`，小端二进制帧 + `SCM_RIGHTS` 传递 lease fd），涵盖 `HELLO`/`HELLO_ACK`、`PANEL_INFO`、`LEASE_REQ`/`LEASE_GRANT`/`LEASE_REVOKE`、`PAUSE_REQ`/`PAUSE_ACK`/`RESUME`/`FIRST_FRAME`、`OSD_SHOW`、`PING`/`PONG` 与 `CTL_STATUS`/`CTL_SWITCH`/`CTL_REVOKE`。
 

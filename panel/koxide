@@ -4,6 +4,7 @@
 #   koxide deploy kodi    --ct 200 [--dir /srv/koxide/panel] [--card auto] [--dry-run] [--revert]
 #   koxide deploy display --ct 212 --backend wayland|xvfb-pipe|xvfb-dma|xorg-lease [--name NAME] [--url URL] [--scale 2] [--fps auto|N] [--dry-run] [--revert]
 #   koxide deploy touch   [--kodi 200] [--dry-run] [--revert]
+#   koxide deploy api     [--port 8790] [--allow CIDR] [--bind IP] [--no-debug-ui] [--dry-run] [--revert]
 #   koxide status         [--kodi 200]
 #   koxide doctor         [--kodi 200] [--display 211,212]
 #   koxide switch <name>  [--wait 5] [--kodi 200]
@@ -399,6 +400,67 @@ deploy_touch() {
     fi
 }
 
+deploy_api() {
+    local port="8790" allow="" bind="" debug_ui="1" dry=0 revert=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --port) port=$2; shift 2;;
+            --allow) allow=$2; shift 2;;
+            --bind) bind=$2; shift 2;;
+            --no-debug-ui) debug_ui="0"; shift;;
+            --repo) REPO=$2; shift 2;;
+            --dry-run) dry=1; shift;;
+            --revert) revert=1; shift;;
+            *) die "未知参数: $1";;
+        esac
+    done
+    if [ "$revert" = "1" ]; then
+        log "停用宿主机 HTTP 控制接口 (koxide-api.service)"
+        [ "$dry" = "1" ] && { info "[dry-run] systemctl disable --now koxide-api && rm -f /etc/default/koxide-api"; return 0; }
+        systemctl disable --now koxide-api 2>/dev/null || true
+        rm -f /etc/default/koxide-api
+        return 0
+    fi
+    # 校验网段格式（若有传入）
+    if [ -n "$allow" ]; then
+        python3 -c 'import ipaddress, sys
+for x in sys.argv[1].split(","):
+    s = x.strip()
+    if s: ipaddress.ip_network(s, strict=False)
+' "$allow" || die "无效的 --allow 网段格式: $allow（示例：192.168.2.0/24）"
+    fi
+    log "部署宿主机跨容器 HTTP 控制接口 (koxide-api.service, port=$port)"
+    if [ -z "$allow" ]; then
+        info "未指定 --allow，将默认仅允许本机 localhost (127.0.0.1)；如需跨容器访问请加 --allow <CIDR>（如 192.168.2.0/24）"
+    else
+        info "允许访问网段: $allow (+ localhost)"
+    fi
+    if [ "$dry" = "1" ]; then
+        info "[dry-run] 将写入 /etc/default/koxide-api，安装 /usr/local/sbin/koxide-api.py 与 koxide-api.service"
+        return 0
+    fi
+    cat > /etc/default/koxide-api <<EOF
+# KoXide HTTP 控制接口配置（由 koxide deploy api 生成）
+KOXIDE_API_PORT=${port}
+KOXIDE_API_ALLOW_CIDR=${allow}
+KOXIDE_API_BIND=${bind}
+KOXIDE_API_DEBUG_UI=${debug_ui}
+EOF
+    chmod 0644 /etc/default/koxide-api
+    install -m 0755 "$REPO/panel/host/koxide-api.py" /usr/local/sbin/koxide-api.py
+    install -m 0644 "$REPO/panel/host/koxide-api.service" /etc/systemd/system/koxide-api.service
+    systemctl daemon-reload
+    systemctl enable --now koxide-api
+    systemctl restart koxide-api
+    sleep 1
+    if systemctl is-active koxide-api >/dev/null 2>&1; then
+        info "koxide-api.service 运行中"
+        python3 -c "import urllib.request; print('   health:', urllib.request.urlopen('http://127.0.0.1:${port}/api/v1/health', timeout=2).read().decode())" 2>/dev/null || warn "健康检查失败"
+    else
+        warn "koxide-api.service 启动异常，请查 journalctl -u koxide-api"
+    fi
+}
+
 cmd_status() {
     require_pve
     local kodi_ct="$DEFAULT_KODI"
@@ -422,6 +484,14 @@ cmd_status() {
     pdir=$(detect_host_panel_dir)
     echo "=== 共享触摸套接字 ($pdir) ==="
     ls -l "$pdir"/touch-*.sock 2>/dev/null | sed 's/^/  /' || echo "  (无)"
+    if systemctl list-unit-files koxide-api.service >/dev/null 2>&1 && [ -f /etc/systemd/system/koxide-api.service ]; then
+        local api_st api_port api_allow
+        api_st=$(systemctl is-active koxide-api 2>/dev/null || echo inactive)
+        api_port=$(sed -n 's/^KOXIDE_API_PORT=//p' /etc/default/koxide-api 2>/dev/null | head -1)
+        api_allow=$(sed -n 's/^KOXIDE_API_ALLOW_CIDR=//p' /etc/default/koxide-api 2>/dev/null | head -1)
+        echo "=== 宿主 HTTP 控制接口 ==="
+        printf "  service : %s  port=%s  allow=%s\n" "$api_st" "${api_port:-8790}" "${api_allow:-localhost-only}"
+    fi
 }
 
 cmd_doctor() {
@@ -489,6 +559,17 @@ cmd_doctor() {
     done
 
     systemctl is-active panel-touch >/dev/null 2>&1 && ok "宿主 panel-touch.service 运行中" || bad "宿主 panel-touch.service 未运行"
+    if [ -f /etc/systemd/system/koxide-api.service ] && systemctl is-enabled koxide-api >/dev/null 2>&1; then
+        local api_port
+        api_port=$(sed -n 's/^KOXIDE_API_PORT=//p' /etc/default/koxide-api 2>/dev/null | head -1)
+        api_port=${api_port:-8790}
+        if systemctl is-active koxide-api >/dev/null 2>&1 && \
+           python3 -c "import json, urllib.request; d=json.loads(urllib.request.urlopen('http://127.0.0.1:${api_port}/api/v1/health', timeout=2).read()); assert d.get('ok') and d.get('shim_ready')" 2>/dev/null; then
+            ok "宿主 koxide-api.service 正常 (:${api_port}, shim_ready=true)"
+        else
+            bad "宿主 koxide-api.service 异常或无法连通垫片 (:${api_port})"
+        fi
+    fi
     return $rc
 }
 
@@ -531,6 +612,7 @@ KoXide 宿主机统一运维入口
   koxide deploy kodi    --ct <id> [--dir DIR] [--card auto] [--dry-run] [--revert]
   koxide deploy display --ct <id> --backend wayland|xvfb-pipe|xvfb-dma|xorg-lease [--name NAME] [--url URL] [--scale 2] [--fps auto|N] [--dry-run] [--revert]
   koxide deploy touch   [--kodi <id>] [--dry-run] [--revert]
+  koxide deploy api     [--port 8790] [--allow CIDR] [--bind IP] [--no-debug-ui] [--dry-run] [--revert]
   koxide status         [--kodi <id>]
   koxide doctor         [--kodi <id>] [--display 211,212]
   koxide switch <name>  [--wait N] [--kodi <id>]
@@ -548,6 +630,7 @@ case "${1:-}" in
             kodi)    shift; deploy_kodi "$@" ;;
             display) shift; deploy_display "$@" ;;
             touch)   shift; deploy_touch "$@" ;;
+            api)     shift; deploy_api "$@" ;;
             *) usage; exit 2 ;;
         esac
         ;;

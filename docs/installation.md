@@ -122,6 +122,18 @@ koxide deploy touch --kodi 200
 
 > 若 Kodi 容器透传了整个 `/dev/input`，建议在容器配置中用 `/dev/null` 屏蔽副屏触摸对应的 `eventX` 节点，防止触摸输入进入 Kodi。
 
+### 第四步：部署跨容器 HTTP 控制接口（可选，供网页/Home Assistant 切源）
+
+```bash
+# 未指定 --allow 时默认仅监听 127.0.0.1（仅本机可访问）
+# 如需允许 PVE 局域网/容器访问，显式指定可访问网段：
+koxide deploy api --allow 192.168.2.0/24
+```
+
+- 零第三方依赖，直接通过 `/opt/panel/lease.sock` 与垫片通信；
+- 内网免鉴权，但**强制校验客户端 IP 属于 `--allow` 配置的 CIDR 网段**；
+- 内置 Web 调试台（`http://<PVE_IP>:8790/`），提供实时状态、点击切源、轮转与待机调试。
+
 ---
 
 ## 3. 启用 Kodi 快捷键插件

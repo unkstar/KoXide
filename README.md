@@ -66,6 +66,9 @@ koxide deploy display --ct 211 --backend xvfb-pipe --url http://127.0.0.1:8899/
 # 3. 部署宿主机自动路由触摸桥（可选，免填容器 IP）
 koxide deploy touch --kodi 200
 
+# 4. 部署跨容器 HTTP 控制接口与内置调试台（可选，按 CIDR 网段放行）
+koxide deploy api --allow 192.168.2.0/24
+
 # 一键体检与验证
 koxide doctor
 koxide status

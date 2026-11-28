@@ -38,6 +38,8 @@ for u in "$REPO"/panel/*.service; do [ -e "$u" ] && install -m 0644 "$u" "$STAGE
 [ -e "$REPO/panel/assets/pm5544_4k.rgb.gz" ] && install -m 0644 "$REPO/panel/assets/pm5544_4k.rgb.gz" "$STAGE/assets/"
 [ -e "$REPO/panel/host/panel-touch.py" ] && install -m 0755 "$REPO/panel/host/panel-touch.py" "$STAGE/host/"
 [ -e "$REPO/panel/host/panel-touch.service" ] && install -m 0644 "$REPO/panel/host/panel-touch.service" "$STAGE/host/"
+[ -e "$REPO/panel/host/koxide-api.py" ] && install -m 0755 "$REPO/panel/host/koxide-api.py" "$STAGE/host/"
+[ -e "$REPO/panel/host/koxide-api.service" ] && install -m 0644 "$REPO/panel/host/koxide-api.service" "$STAGE/host/"
 [ -d "$REPO/panel/kodi" ] && cp -a "$REPO/panel/kodi" "$STAGE/addon/"
 for d in installation.md manual.md; do
   [ -e "$REPO/docs/$d" ] && install -m 0644 "$REPO/docs/$d" "$STAGE/docs/"
